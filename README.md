@@ -87,7 +87,7 @@ Start here:
 - [CLI](docs/docs/reference/cli.mdx)
 - [File formats](docs/docs/reference/file-formats.mdx)
 
-Published site: <https://guillaume.github.io/dyp/>
+Published site: <https://ledge2494.github.io/dyp/>
 
 ## Development
 
