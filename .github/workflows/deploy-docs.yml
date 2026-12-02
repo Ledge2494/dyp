@@ -41,7 +41,7 @@ jobs:
         run: npm ci
 
       - name: Build Docusaurus
-        run: npm run build-full
+        run: npm run build
 
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v5
