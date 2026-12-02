@@ -1,0 +1,179 @@
+---
+title: Exporting views
+sidebar_position: 3.5
+description: Export every diagram and table to PNG, JPEG, WEBP, or PDF, and tables to Excel workbooks.
+---
+
+# Exporting views and tables
+
+Every core view can be exported from the desktop client. Diagrams and tables share one
+export service, so a built-in view and a plugin view expose the same action and file
+dialog. Exports are rendered on the client from the current project snapshot and never
+change the document; the server does not receive an export request or write an audit
+entry.
+
+## What can be exported
+
+| View surface | Examples | PNG | JPEG | WEBP | PDF | XLSX |
+|---|---|---|---|---|---|---|
+| Graph | WBS/OBS **Chart**, PERT, Link map, plugin graph | Yes | Yes | Yes | Yes | No |
+| Timeline | Gantt | Yes | Yes | Yes | Yes | No |
+| Tree | WBS and OBS tree tabs | Yes | Yes | Yes | Yes | Yes |
+| Table | RACI, FMEA, plugin table | Yes | Yes | Yes | Yes | Yes |
+
+“Every diagram” means every graph, timeline, and tree projection; “every table” means
+every table surface, including a tree rendered as an indented table. The export action
+exports the **active tab**, not every tab at once.
+
+The format list is capability-driven. Every **core** module must provide an exporter for
+every output its surface supports, using the shared default renderer where suitable;
+core modules may not disable a supported output. Plugins are exempt from that hard
+requirement: a plugin may implement a subset and show the remaining formats disabled
+with a short reason instead of failing after the user chooses a destination.
+
+## Scope
+
+| Scope | Diagram surfaces | Table surfaces |
+|---|---|---|
+| Current view | Applies the view's filters; exports the full diagram extent, never just the visible viewport | Applies filters, sorting, grouping, and visible columns |
+| Full content | Ignores view filters; exports the whole diagram | Ignores filters, sorting, and grouping; **column visibility is still honoured**, and hidden columns are not exported |
+
+- Diagrams are never cropped to the scroll position. A zoomed-in Gantt still exports
+  the complete timeline.
+- Tables default to **Current view**. The dialog also offers **Full table**, which
+  ignores filters and sorting but still honours column visibility; hidden columns are
+  never written. To export a hidden column such as an FMEA action, show it first with
+  `View > Show FMEA actions`.
+- A table exported in Current view carries a note that filters or hidden columns were
+  applied. A full export carries a filter note only when a hidden column was omitted.
+- Scope affects the export only. It never changes the project, a saved view, or another
+  collaborator's screen.
+
+## Export dialog
+
+`File > Export > View…` and `Ctrl+E` open the export dialog for the active tab.
+
+| Field | Options | Default |
+|---|---|---|
+| Format | PNG, JPEG, WEBP, PDF, XLSX (tables only) | PNG |
+| Scope | Current view, Full content | Current view |
+| Image DPI | 72–600 | `export.image_dpi` (150) |
+| Background | White, theme background, transparent (PNG/WEBP only) | White |
+| PDF page | A4, A3, Letter, Tabloid | `export.pdf_page_size` (A4) |
+| PDF orientation | Auto, portrait, landscape | Auto |
+| PDF layout | Fit to one page, tile at 100% | Fit to one page |
+| Include title and legend | On/off | On |
+| Destination | File chooser | `export.directory`, then the last used directory |
+
+The dialog remembers the last format, scope, DPI, page size, and destination per user.
+The defaults come from the `[export]` keys in
+[Configuration](./configuration). Changing a default does not alter an existing
+project.
+
+The title block contains the project name, view title, export timestamp in UTC, the
+applied scope, and a short filter/hidden-column note when relevant. It can be disabled
+for a clean image.
+
+## Rendering images and PDF
+
+The client renders exports offscreen with Qt; it does not take a screenshot of the
+desktop and does not open an extra window.
+
+- **PNG** is lossless with an optional alpha channel.
+- **JPEG** and **WEBP** use quality 90 by default; transparency is flattened onto the
+  selected background.
+- Raster scale is `DPI / 96`. At the default 150 DPI, a diagram designed at 96 DPI is
+  rendered at 1.5625 times its scene size.
+- One raster export is capped at **100 megapixels** and **20,000 pixels** on either
+  axis. A larger request is refused with the estimated size and a suggestion to use
+  PDF or a lower DPI. DYP never silently downsamples.
+- **PDF** is written with `QPdfWriter` as vector content. Text stays selectable and
+  embedded fonts are used. PDF output is not tagged PDF; the accessible copy remains
+  the application view.
+- A diagram that does not fit the selected page is scaled down in **Fit to one page**,
+  or split across pages with a 10 mm overlap in **Tile at 100%**. The title block is
+  repeated on each tiled page.
+- Table PDFs paginate by rows, repeat the header row, and keep columns on one page
+  where possible. Very wide tables use landscape automatically unless the user chose
+  portrait.
+- The export is produced from the same immutable snapshot revision as the view. An
+  edit that arrives during rendering is not mixed into the file; the next export uses
+  the newer revision.
+
+## Excel workbooks
+
+Tables export to `.xlsx` with `openpyxl`. A workbook contains one data worksheet for
+the exported table; additional sheets are authorized for a legend, notes, or a
+continuation when a table cannot fit one sheet.
+
+- The sheet name is the sanitized view title, limited to 31 characters and the
+  characters Excel accepts.
+- Row 1 is a styled header. It is frozen (`A2`) and carries an autofilter.
+- Column widths are sized from the header and a sample of values, with a maximum so a
+  long note does not create an unusable sheet.
+- Dates are written as date cells (`YYYY-MM-DD` display), scores/percentages/RPN as
+  numbers, booleans as booleans, and everything else as text. Values are written, not
+  formulas: reopening the workbook never recalculates from a stale project.
+- FMEA risk cells carry the same criticality fill as the on-screen heatmap, and a
+  legend sheet is added when more than one band is used. Multiple worksheets are
+  allowed; the data sheet is always first.
+- The Current view scope writes only visible rows and columns in display order. Full
+  table writes all rows but still omits columns hidden in the view; show a hidden
+  action column before exporting it.
+- Project text is never turned into a hyperlink. A value that starts with `=`, `+`,
+  `-`, or `@` is prefixed so spreadsheet software treats it as literal text; this
+  blocks formula injection from imported or pasted content.
+- The workbook has no external links, macros, embedded objects, or credentials.
+
+The largest supported table is bounded by the project limits (10,000 items), well
+below Excel's row limit. If a future limit exceeds it, the exporter writes multiple
+sheets and reports the split. Multiple sheets are explicitly allowed; consumers must
+not assume a single-sheet workbook.
+
+## File names and writing
+
+The default name is:
+
+```text
+<project-slug>_<view-id>_<YYYYMMDD-HHMMSS>.<ext>
+```
+
+- The name is sanitized for the target OS and shortened to 120 characters.
+- An existing file is never overwritten silently; the dialog asks, and a batch-free
+  export uses a numeric suffix only when the user chose not to overwrite.
+- The exporter writes to a temporary file beside the destination and renames it on
+  success. Cancelling or failing removes the temporary file, so a partial image,
+  PDF, or workbook is not left behind.
+- A destination error (permission, missing directory, full disk) is reported before
+  any project state is touched.
+
+## Permissions and privacy
+
+- Every project member can export locally, including viewers. Export is a client-side
+  rendering of data the user can already read, so it has no separate role check and no
+  server authorization step. Offline mode uses the cached snapshot and the same rule.
+- An export is written to the user's chosen local path and is not uploaded to the
+  server. It is not a server-side project export and does not appear in the server
+  audit log. Only a server CLI export is audited.
+- Exports contain the data visible in the chosen scope, including risks and
+  assignments. Treat them with the same care as a screenshot or CSV; the file is
+  outside DYP's access control once written.
+- A plugin-provided custom renderer is trusted client code, like the rest of the
+  plugin. It receives the same frozen snapshot as the module; it cannot grant itself
+  access to a project the user cannot read.
+
+## Failure handling
+
+| Failure | Behaviour |
+|---|---|
+| Format unsupported by the module | Option disabled with a reason; other formats remain available |
+| Raster limit exceeded | Refuse with estimated pixels and suggest PDF/lower DPI |
+| Graphviz fell back to layered layout | Export what is on screen and add a note to the title block; never wait indefinitely for `dot` |
+| Core module renderer fails | Export fails for that module with a path-specific message; the project and other formats stay usable |
+| Plugin renderer raises | Export fails for that plugin module; the project and other formats stay usable |
+| Destination unwritable | Error dialog with path and OS message; temporary file removed |
+| User cancels | Worker is cancelled, temporary file removed, no partial output |
+
+Exports are not importable project files. Use `.dyp` for a complete project transfer,
+MSPDI for MS Project/ProjectLibre, and JSON/CSV for data interchange as described in
+[File formats](./file-formats).

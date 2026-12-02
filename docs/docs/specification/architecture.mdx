@@ -1,0 +1,318 @@
+---
+title: Architecture
+sidebar_position: 3
+description: System context, containers, deployment modes, module boundaries, and architecture decisions.
+---
+
+# Architecture
+
+DYP is a client-server application in which the **live project is a replicated CRDT
+document**. The server provides authentication, project metadata, room relay,
+persistence, and administration. Both front ends share a pure-Python domain core that
+owns all methodology rules.
+
+## System context
+
+```plantuml
+@startuml
+skinparam componentStyle rectangle
+left to right direction
+
+actor "Project manager" as PM
+actor "Team member" as TM
+actor "Administrator" as ADM
+
+rectangle "DYP desktop client\n(PySide6)" as CLIENT
+rectangle "DYP server\n(FastAPI + Urwid)" as SERVER
+cloud "TLS reverse proxy\n(optional, production)" as PROXY
+database "Team data\n(SQLite + blobs)" as DATA
+
+PM --> CLIENT : plans, reviews, assigns
+TM --> CLIENT : updates work, comments
+ADM --> SERVER : SSH, tmux, CLI, TUI
+
+CLIENT --> PROXY : HTTPS / WSS
+PROXY --> SERVER
+CLIENT ..> SERVER : direct on loopback\n(embedded mode)
+SERVER --> DATA : metadata, ystores,\nattachments, backups
+
+note right of SERVER
+  The server never renders a GUI.
+  It can run headless under systemd
+  or with its terminal dashboard.
+end note
+@enduml
+```
+
+## Containers
+
+```plantuml
+@startuml
+skinparam componentStyle rectangle
+
+package "Desktop client" {
+  [PySide6 views] as UI
+  [View models] as VM
+  [Local ystore cache] as CACHE
+  [Sync client] as SYNC
+}
+
+package "Server" {
+  [FastAPI REST] as REST
+  [WebSocket rooms] as WSRV
+  [Urwid TUI + CLI] as TUI
+  [Auth and ACL] as AUTH
+  [Room manager] as ROOMS
+}
+
+package "dyp-core (pure Python)" {
+  [Domain model] as DOM
+  [Schedule engine] as SCHED
+  [RACI / FMEA / link derivation] as DERIVE
+  [Validation and integrity] as VALID
+}
+
+package "Shared adapters" {
+  [CRDT document mapping] as CRDT
+  [Importers / exporters] as IO
+  [Storage: metadata + blobs] as STORE
+}
+
+database "Metadata SQLite" as META
+database "Per-project ystores" as YDB
+cloud "Blob backend\n(filesystem, FTP, S3)" as BLOB
+
+UI --> VM
+VM --> DOM
+VM --> CRDT
+VM --> CACHE
+SYNC <--> WSRV : Y-protocol over WSS
+VM --> REST : HTTPS
+REST --> AUTH
+REST --> ROOMS
+REST --> META
+ROOMS --> YDB
+ROOMS --> CRDT
+WSRV --> ROOMS
+TUI --> AUTH
+TUI --> META
+TUI --> ROOMS
+
+DOM --> SCHED
+DOM --> DERIVE
+DOM --> VALID
+CRDT --> DOM
+IO --> DOM
+STORE --> META
+STORE --> BLOB
+
+note bottom of CRDT
+  pycrdt is the only layer that knows
+  the wire representation. Domain code
+  works with plain dataclasses.
+end note
+@enduml
+```
+
+## Deployment modes
+
+| Mode | Binary | Server process | Typical use |
+|---|---|---|---|
+| **Desktop only** | `dyp` | Embedded, bound to `127.0.0.1` | Single user; local project; no collaboration |
+| **Team client** | `dyp` or `dyp-client` | Remote `dyp-server` | Team collaboration |
+| **Server with TUI** | `dyp-server` | Local, dashboard attached | Small team; administrator logs in over SSH |
+| **Headless server** | `dyp-server serve --no-tui` | Local, no terminal | systemd, container, unattended host |
+
+```mermaid
+flowchart LR
+  START["Launch dyp"] --> Q{"Arguments?"}
+  Q -->|"none"| GUI["GUI client"]
+  Q -->|"server ..."| SRV["Server CLI or TUI"]
+  GUI --> LOCAL{"Local or remote?"}
+  LOCAL -->|"solo"| EMB["Embedded server on loopback"]
+  LOCAL -->|"team"| REMOTE["Remote server URL"]
+  SRV --> MODE{"serve?"}
+  MODE -->|"yes"| HEAD["Headless FastAPI"]
+  MODE -->|"no"| TUI["Urwid dashboard"]
+```
+
+The embedded server is the same code path as the standalone server, started in a
+background task on the client's asyncio loop. It binds to loopback by default and
+must be enabled explicitly for LAN access, with a warning in the UI.
+
+## Planned source layout
+
+```text
+src/dyp/
+  __init__.py            # version
+  __main__.py            # dispatches GUI vs server, handles PyInstaller entry
+  core/
+    model/               # dataclasses, enums, identifiers, invariants
+    schedule/            # calendar, forward/backward pass, critical path, PERT
+    derive/              # RACI, rollups, link computations
+    validation/          # integrity rules and reports
+    importers/           # MSPDI, JSON, and single-file .dyp readers
+    exporters/           # MSPDI, JSON, CSV, and single-file .dyp writers
+  diagrams/
+    contracts.py         # DiagramDescriptor, DiagramModule, commands, EditPlan
+    registry.py          # registration, ordering, duplicate detection
+    query.py             # frozen-snapshot cross-diagram read API
+    extensions.py        # namespaced project extension data
+  layout/
+    engine.py            # LayoutEngine protocol, cache keys, fallback selection
+    graphviz.py          # deterministic DOT builder and dot -Tjson adapter
+    fallback.py          # deterministic layered layout when dot is unavailable
+  plugins/
+    manifest.py          # plugin.toml parsing and API-version checks
+    loader.py            # allowlist, import, registration, failure isolation
+    api.py               # narrow client-side plugin API
+  collab/
+    document.py          # Y.Doc schema, entity mapping, transactions
+    awareness.py         # presence payloads
+    undo.py              # local undo manager wrapper
+  protocol/
+    dto.py               # Pydantic request/response and event models
+    errors.py            # error codes shared with the client
+  client/
+    app.py               # QApplication, qasync, crash handler
+    diagrams/             # DiagramHost, graph/table hosts, built-in modules
+    views/               # Gantt timeline, inspectors, dialogs
+    models/              # Qt item models and proxies
+    services/            # sync, API client, local cache, settings
+    widgets/             # Gantt graphics items, shared editors
+  server/
+    app.py               # FastAPI application factory and lifespan
+    api/                 # routers: auth, projects, members, admin, health
+    rooms/               # room manager, FastAPI websocket adapter, ACL filter
+    tui/                 # Urwid dashboard
+    cli.py               # argparse command tree
+  storage/
+    metadata/            # SQLAlchemy models, repositories, migrations
+    blobs/               # BlobStore protocol, filesystem, FTP, S3
+  config/
+    settings.py          # pydantic-settings model, precedence, validation
+  resources/             # icons, palettes, translations, sample MSPDI
+tests/
+  unit/ integration/ ui/ fixtures/
+packaging/
+  dyp.spec  dyp-client.spec  dyp-server.spec
+```
+
+### Dependency rules
+
+```text
+core        -> standard library only (dataclasses, datetime, uuid, decimal)
+diagrams    -> core
+layout      -> diagrams (subprocess to Graphviz is isolated here)
+collab      -> core + pycrdt
+protocol    -> pydantic only
+storage     -> core + SQLAlchemy/Alembic (+ optional boto3, ftplib)
+importers   -> core (+ lxml for XML hardening)
+client      -> core, diagrams, layout, plugins, collab, protocol + PySide6, qasync, httpx, openpyxl
+server      -> core, collab, protocol, storage, importers + FastAPI, uvicorn, urwid
+```
+
+`core` must not import Qt, FastAPI, pycrdt, SQLAlchemy, or filesystem I/O. `diagrams`
+is pure data and query code; `layout` is the only package that starts an external
+process. `server` must not import `diagrams`, `layout`, or `plugins`: extension data is
+opaque to the server, and no plugin or Graphviz process runs on the server. These
+rules are enforced by an import-linter check in CI and are what makes the same scheduling
+and RACI rules available to the server, the client, and the test suite.
+
+## Architecture decisions
+
+| ID | Decision | Rationale | Consequence |
+|---|---|---|---|
+| ADR-01 | One project graph; WBS, OBS, Gantt, PERT, RACI, and FMEA are projections | Cross-methodology links become a property of the model instead of integration code | Views share identifiers and must recompute consistently; no independent per-tool data stores |
+| ADR-02 | CRDT document is the live source of truth; flat keyed maps with `parent_id` pointers | Fast lookup, simple concurrent insert/delete, no index-shifting arrays, moves are one field write | Trees are reconstructed by scanning; concurrent moves are last-writer-wins and need cycle repair |
+| ADR-03 | Local-first clients; server relays and persists | Offline work is a hard requirement; server outages must not stop editing | Conflict semantics must be documented; server-side validation is advisory except for ACL |
+| ADR-04 | One pure-Python core shared by both front ends | A second implementation of scheduling or RACI would drift immediately | Core must stay I/O-free; adapters convert dataclasses to Qt models and Pydantic DTOs |
+| ADR-05 | Separate metadata database and per-project ystore databases | Isolates CRDT write contention; deleting or archiving a project is a directory operation | Backups must capture two kinds of database plus blobs; transactions do not span projects |
+| ADR-06 | Blob storage abstracted; remote backends not on the CRDT hot path | FTP and S3 have higher latency and weaker atomicity; live edits must stay local | Attachments/snapshots/backups use `BlobStore`; `.dyp` exports build locally; doc updates stay in local SQLite |
+| ADR-07 | TUI is an administrative front end; headless mode for unattended servers | Urwid plus asyncio is convenient interactively but wrong for systemd | Two server entry modes to test; TUI must not be required for operation |
+| ADR-08 | PyInstaller **onefile** is the required release artefact; onedir is a development-only option | "Single executable" means one file per programme, not a launcher plus a directory | Each release asset is one executable; first launch extracts to a temporary directory, so startup is slower and antivirus heuristics must be tested |
+| ADR-09 | MSPDI XML first; `.mpp` later through an optional Java bridge | MSPDI is open and produced by both MS Project and ProjectLibre; MPP parsing needs proprietary/Java tooling | Import is not lossless; unsupported elements are reported, not silently dropped |
+| ADR-10 | Local accounts and bearer tokens; TLS terminated by a reverse proxy | Keeps the server dependency-light and operable on a team LAN | Administrators must configure TLS for internet exposure; token theft is an accepted risk |
+| ADR-11 | Pydantic at the API boundary, dataclasses in the core | Avoids coupling domain rules to a serialization framework | Explicit DTO mapping code; tests cover round-trips |
+| ADR-12 | Comments are CRDT threads; chat is out of scope | Comments survive offline merges and remain anchored to elements | Comment permissions follow editor role in 1.0 (see open decision D8) |
+| ADR-13 | Project exchange is one SQLite `.dyp` file, not a ZIP, directory, or sidecar set | A project should be one copyable file; SQLite is already a dependency and gives integrity checks, BLOB storage, and atomic replacement | SQLite file bytes are not a cross-version reproducibility checksum; runtime storage and administrative backups remain multi-file for concurrency and recovery |
+| ADR-14 | PERT notation is a per-project presentation setting (`aon` or `aoa`), not a second project model | Locale conventions differ, but collaborators must review the same drawing; duplicating the network per notation would drift | AOA is a read-only projection for finish-to-start networks with zero lag; switching it never changes durations or the logical critical path and never stores event data; PERT has no dates |
+| ADR-15 | Graphviz computes geometry for node-and-edge diagrams; Qt renders it natively | One mature layout engine avoids a hand-written layout per methodology, while `QGraphicsView` keeps labels, selection, zoom, and accessibility inside the Qt window | The client ships a Graphviz runtime (or resolves one and reports it), needs a timeout and layered fallback, and must license the bundled binary |
+| ADR-16 | Every diagram is a registered `DiagramModule`; the shell has no static view list | A new method is one module plus registration, with the same read, cross-read, edit, validation, and persistence path as a built-in | The module contract must stay narrow; modules cannot import one another or touch the CRDT document directly |
+| ADR-17 | Plugin data lives in a namespaced project `extensions` map; plugins are optional, client-only, and disabled by default | New methods can ship without a core schema change while the server and every unmodified client preserve their data | Plugin code is trusted client code, not a sandbox; unknown namespaces must survive every load/save/export, and core-affecting data still needs a core change |
+| ADR-18 | Every export — view/table images and XLSX plus `.dyp`, MSPDI, JSON, and CSV — runs in the client. The server has no HTTP export endpoint; only the server CLI can export | Export needs the live Qt scene, fonts, image plugins, and Graphviz geometry, so the client is the only place with a complete rendering stack. Keeping every export local also means the server cannot log one | `client/export` owns rendering and file writing; the API imports and attachments but does not export. `dyp-server project export` is an administrator CLI operation and the only audited export |
+
+## Runtime and concurrency
+
+### Desktop client
+
+- The Qt main thread owns all widgets. A single asyncio loop is integrated through
+  `qasync`.
+- CRDT mutations happen on the asyncio loop, serialised per project. Observers
+  produce a dirty signal, and a short debounce (50–100 ms) refreshes view models.
+- Schedule and derivation work above a size threshold runs in a worker thread via
+  `asyncio.to_thread`, keyed by document revision. Stale results are discarded.
+- Network I/O is asynchronous (`httpx` for REST, `websockets` through the pycrdt
+  connector for sync). Qt signals carry results back to widgets.
+- Graphviz layout runs in a worker thread with a generation token and a timeout. A
+  result is accepted only for the revision and graph hash that requested it; a newer
+  edit discards the old layout. A failed layout falls back to the layered engine
+  without blocking the UI.
+- Image, PDF, and XLSX exports render from a frozen snapshot revision in a worker
+  thread. Progress is reported per page/sheet; cancellation removes the temporary file.
+  No export writes to the document or requires the room to be online.
+- Plugin discovery, manifest validation, and `register()` run on the Qt main thread at
+  startup, before project tabs are built. Plugin data access goes through the same
+  snapshot and command path as a built-in module.
+
+### Server
+
+- One asyncio event loop runs FastAPI/uvicorn and the room manager.
+- Synchronous SQLAlchemy metadata calls run in the threadpool (FastAPI dependency
+  functions or `run_in_threadpool`). YStore operations are async.
+- Each project room serialises document updates; no shared mutable document crosses
+  rooms.
+- CPU-heavy operations (snapshot creation, server CLI export, MSPDI export) run in a
+  worker thread with a per-project lock. The HTTP server never exports.
+
+## Error and failure model
+
+| Failure | Detection | Behaviour |
+|---|---|---|
+| Server unreachable | Sync client / HTTP error | Client stays usable offline; status shows offline; retry with backoff |
+| Token expired | REST 401, WS close 4401 | Refresh once, then prompt for login |
+| Permission denied | REST 403, WS close 4403 | Revert optimistic UI action; show read-only state |
+| Document integrity anomaly after merge | Core validation on each snapshot | Integrity panel lists cycles, orphans, duplicate keys; editing continues |
+| Disk full / store failure | SQLite or blob error | Server reports unhealthy; clients continue locally; administrator alerted |
+| Corrupt import file | Parser validation | Import aborts atomically with a report; project unchanged |
+| Crash during edit | WAL and ystore replay on start | Recover last acknowledged state; no acknowledged edit lost |
+| Graphviz unavailable or slow | `FileNotFoundError`, non-zero exit, bad JSON, or `layout.timeout_ms` | Tab shows the deterministic layered fallback and a banner; no document change |
+| Export renderer fails | Qt paint error, missing image plugin, openpyxl error, or destination error | Export fails with a path-specific message; temporary file removed; project, view, and other formats stay usable |
+| Plugin fails to load or raises | Manifest check, import error, API-version check, callback exception | Plugin and its tabs are skipped; extension data remains; other tabs and saving continue |
+
+Errors cross boundaries as stable codes (`protocol/errors.py`) rendered by the client
+and the API error envelope described in [API](./api).
+
+## Extensibility points
+
+- **Diagram modules**: a module declares a descriptor and implements build, commands,
+  validation, and an edit plan. Built-ins and plugins use the same registry; see
+  [Diagram platform](./diagram-platform).
+- **Layout engines**: `LayoutEngine` has a Graphviz implementation and a deterministic
+  layered fallback. A new engine supplies geometry only; it does not own editing.
+- **Importers/exporters**: register a project-format handler with read/write
+  capabilities and a capability report.
+- **View exporters**: the shared `ExportService` covers graph, timeline, tree, and
+  table surfaces; a module narrows or extends its `ExportSpec` and may supply a custom
+  painter. Modules never write the destination file themselves.
+- **Blob backends**: implement `BlobStore`; selected by configuration.
+- **Auth providers**: interface reserved for OIDC in a later release; 1.0 ships local
+  accounts only.
+- **Plugins**: an optional client-side `plugin.toml` package may register a
+  `DiagramModule` or enhance an existing one, and stores its own data in a namespaced
+  project extension. Plugins are disabled by default and are not loaded by the server.
+
+Per-view databases and independent methodology stores remain deliberately avoided:
+they would duplicate the project graph and break cross-diagram consistency. Plugin
+code is not a sandbox; the extension namespace preserves data but does not grant the
+core trust to plugin-defined fields.

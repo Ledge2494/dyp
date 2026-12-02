@@ -1,0 +1,273 @@
+---
+title: Collaboration
+sidebar_position: 7
+description: CRDT document sync, WebSocket transport, presence, offline editing, permissions, and conflict semantics.
+---
+
+# Collaboration
+
+Collaboration is local-first. Each client holds a full replica of the project CRDT
+document, edits it offline, and synchronizes when a connection is available. The
+server authenticates, authorizes, relays updates between clients, and persists them.
+It does not run a second copy of the domain rules to arbitrate edits.
+
+## Model
+
+- One `pycrdt.Doc` per project, replicated to every connected client.
+- The document layout is defined in [Domain model](./domain-model): flat keyed maps
+  for entities, parent pointers for trees, scalar fields for values.
+- Clients generate entity IDs locally (UUIDv7), so creating work offline needs no
+  server round-trip and cannot collide.
+- The server is a peer with persistence, not a source of truth that overwrites
+  clients. Merge is commutative, associative, and idempotent by CRDT construction.
+- Presence, selections, and cursors live in **awareness**, not in the document. They
+  are ephemeral and never written to storage.
+
+## Transport
+
+The client speaks the Yjs sync protocol over a binary WebSocket. REST remains JSON;
+the collaboration socket does not tunnel JSON payloads.
+
+| Property | Value |
+|---|---|
+| Endpoint | `wss://host/ws/projects/{project_id}?ticket=...` |
+| Authentication | Short-lived single-use ticket from `POST /api/v1/projects/{id}/ws-ticket` |
+| Framing | Binary Y messages (varint message type + payload) |
+| Message types | SYNC, AWARENESS (AUTH is reserved and unused in 1.0) |
+| Max message | 1 MiB by default; larger messages close the socket with 4409 |
+| Max clients per room | 50 by default, with at most 15 editors |
+| Compression | Not enabled in 1.0; measured before adding |
+
+The ticket is required because browsers and reverse proxies often log query strings
+and because a WebSocket cannot send an `Authorization` header in every client stack.
+Tickets are random 32-byte values, stored hashed, bound to user, project, and role,
+valid for 60 seconds, and consumed once.
+
+## Server integration
+
+`pycrdt-websocket` provides the room and sync machinery. FastAPI adapts its
+`Websocket` protocol to the ASGI socket:
+
+```python
+class FastAPIWebsocket:
+    def __init__(self, ws, role):
+        self._ws = ws
+        self.role = role
+
+    @property
+    def path(self):
+        return self._ws.url.path
+
+    async def send(self, message: bytes):
+        await self._ws.send_bytes(message)
+
+    async def receive(self):
+        return await self._ws.receive_bytes()
+
+    async def close(self, code: int, reason: str):
+        await self._ws.close(code=code, reason=reason)
+```
+
+The room name is the project ID taken from the socket path. A `WebsocketServer`
+instance owns rooms, creates them on demand from a `SQLiteYStore` factory rooted in
+the project directory, and unloads idle rooms after `idle_room_timeout_seconds`
+(default 900 seconds). `auto_clean_rooms` removes empty rooms.
+
+### Read-only enforcement
+
+`YRoom` broadcasts to every client, so the server must filter **inbound** frames for
+viewers before they reach the room. The adapter wraps `receive` and:
+
+- allows awareness frames (presence is fine for viewers),
+- allows the sync step-1 request (read a state vector),
+- drops sync step-2 and update frames from viewers, counting them for rate limits,
+- closes with 4403 after repeated write attempts.
+
+This is an authorization filter, not document validation. A malformed CRDT update
+that passes the filter is rejected by pycrdt and closes the connection with 1011.
+
+```plantuml
+@startuml
+actor User
+participant "Qt client" as C
+participant "FastAPI" as API
+participant "WebSocket adapter" as WS
+participant "Room manager" as RM
+database "SQLiteYStore" as STORE
+
+User -> C : open project
+C -> API : POST /projects/{id}/ws-ticket
+API --> C : ticket, role
+C -> WS : connect ?ticket=...
+WS -> API : validate and consume ticket
+WS -> RM : get or start room
+RM -> STORE : load document updates
+STORE --> RM : updates
+RM --> C : sync step 1
+C --> RM : sync step 2 + state vector
+RM --> C : missing updates
+C -> RM : local update
+RM -> STORE : append update
+RM --> C : broadcast to peers
+@enduml
+```
+
+## Connection lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Disconnected
+  Disconnected --> Authenticating: user opens project
+  Authenticating --> Syncing: ticket accepted
+  Authenticating --> ReadOnly: role is viewer
+  Authenticating --> Disconnected: 4401 / 4403 / 4404
+  Syncing --> Live: state vectors reconciled
+  Live --> Reconnecting: socket lost
+  Reconnecting --> Syncing: backoff elapsed
+  Reconnecting --> Offline: attempts exhausted
+  Offline --> Syncing: network returns
+  Live --> ReadOnly: permission downgraded
+  Live --> Disconnected: project archived or closed
+```
+
+- Backoff starts at 0.5 s, doubles to 30 s, with jitter.
+- Reconnect sends the client's state vector and merges only missing updates.
+- The client keeps editing while reconnecting or offline; the status bar shows the
+  state and unsynced change count.
+- On reconnect, the client's local ystore is merged with the server's; neither side
+  discards local history.
+
+## Offline editing
+
+Each client keeps a local `SQLiteYStore` per project under its application data
+directory. The document is loaded from the local store at startup, edited normally,
+and appended locally. Connection is an optimization, not a prerequisite.
+
+- Local stores are per user and per project; they are never copied between users.
+- On logout, the local cache is either kept (default) or cleared (setting), subject to
+  a warning about unsynced changes.
+- First sync of a project the client has never seen downloads the full document.
+- A local store may outlive a server restore. After a server restore, clients are
+  asked to discard local history for the affected project to avoid resurrecting
+  deleted work.
+
+## Roles and permissions
+
+| Capability | Owner | Editor | Viewer |
+|---|---|---|---|
+| Read document, presence, comments | Yes | Yes | Yes |
+| Send document updates | Yes | Yes | No |
+| Create and edit comments | Yes | Yes | No |
+| Import, export, attachments | Yes | Yes | No |
+| Manage members and roles | Yes | No | No |
+| Archive, restore, delete project | Yes | No | No |
+| Create baselines | Yes | Yes | No |
+
+Project-level roles are enforced by the server on both REST and WebSocket paths.
+There is no field-level permission in 1.0: a viewer sees the whole project document.
+Roles are not a confidentiality boundary between members of the same project.
+
+## Presence and awareness
+
+Awareness state per client:
+
+```json
+{
+  "client_id": "session-scoped",
+  "user_id": "uuid",
+  "display_name": "Alice",
+  "color": "#2f6fed",
+  "view": "gantt",
+  "selected_item_id": "uuid or null",
+  "editing_item_id": "uuid or null",
+  "last_seen": "RFC3339 UTC"
+}
+```
+
+Presence expires after 30 seconds without an update. It is shown as avatars in the
+toolbar and as colored outlines on the selected item. Awareness is never used to
+decide permissions or to resolve conflicts.
+
+## Comments
+
+- Each thread is a `Y.Map` anchored to an item ID, with a `messages` `Y.Array`.
+- Messages are append-only maps containing `id`, `author_id`, `body`, `created_at`,
+  and optional `mentions` (member IDs).
+- Concurrent messages all survive; ordering follows array insertion, and the UI sorts
+  by creation time with a stable tie-break on message ID.
+- Editing a comment replaces its `body` field; deletion sets `deleted`, preserving
+  the thread history.
+- Resolution is a boolean on the thread. Reopening keeps the messages.
+- Comment authorship uses the authenticated user; the server stamps the connection's
+  user ID into an audit record but does not rewrite document fields.
+
+## Undo
+
+- Undo is local and scoped to the current user's own changes using origins tracked by
+  an undo manager.
+- Undo does not revert other users' edits and is not synchronized.
+- Undo history is kept per session and per project; it is cleared when the project is
+  closed.
+- Structural operations (reparent, delete) are undoable; an undo that would recreate a
+  cycle is refused with an explanation.
+
+## Conflict semantics
+
+CRDT merge guarantees convergence of the document, not business validity. The
+following table is the contract shown to users.
+
+| Situation | Result | User experience |
+|---|---|---|
+| Same scalar field edited concurrently | One value wins per CRDT ordering | The losing value is gone; no conflict dialog |
+| Same entity created concurrently | IDs are UUIDv7, so this is practically impossible; if forced, fields merge under one ID | Undo duplicate, then retry |
+| Same assignment pair created concurrently | Deterministic key yields one row; role is last-writer-wins | One visible row |
+| Same dependency pair created concurrently | Deterministic key yields one edge; type and lag are last-writer-wins | One visible edge |
+| Delete versus edit | Deleted flag and field are independent; both survive | Item may be hidden while the edit exists; restore shows edited value |
+| Move versus delete | Parent pointer and deleted flag are independent | Item can be orphaned; integrity panel offers repair |
+| Reparent creating a cycle | Document converges with a cycle; validation detects it | Schedule blocked for affected items; user is asked to break the cycle |
+| Parent deleted, child added | Child becomes an orphan | Integrity panel; reparent or delete |
+| Comment added concurrently | Both messages preserved | Thread shows both |
+| Same extension record edited concurrently | Record IDs are UUIDv7 and fields are last-writer-wins; unknown namespaces are preserved | The owning module sees the merged record; core data is unaffected |
+| Schema version mismatch | Server refuses the room with close 4406 | Client asks the user to upgrade |
+
+DYP never silently reorders or deletes user data to make the model valid. It surfaces
+the anomaly and offers an explicit repair.
+
+## Limits and abuse handling
+
+| Limit | Default | Action |
+|---|---|---|
+| Message size | 1 MiB | Close 4409 |
+| Updates per second per client | 50, burst 100 | Throttle, then close 4409 |
+| Clients per room | 50 total; 15 editors | Admit viewers while editors are below 15; reject with 4429 when either cap is reached |
+| Document size | 100 MiB serialized | Warn at 75 %, refuse new writes at 100 % |
+| Awareness rate | 10 per second | Drop excess silently |
+| Idle room | 900 s | Unload after flushing the ystore |
+
+## Persistence and compaction
+
+- Every accepted update is appended to the room's `SQLiteYStore` before it is
+  broadcast; a client only considers an edit acknowledged when its own update is
+  stored (or when offline, stored locally).
+- The server periodically compacts a project: every 1,000 updates or 10 MiB, it
+  writes a full state snapshot into the ystore and truncates older entries, keeping
+  the two most recent snapshots.
+- Snapshot maintenance runs when a room has no connected clients, or under a
+  short-lived write lock when compaction cannot wait.
+- Backups use the SQLite backup API on the ystore so a snapshot is consistent while
+  edits continue.
+
+## Test strategy
+
+- Two or more in-process clients apply randomized operations and must converge to
+  identical serialized state (property-based tests).
+- Offline replay: disconnect, edit, reconnect, verify both sides converge and no
+  acknowledged update is lost.
+- ACL tests: viewer updates are dropped, role changes take effect on reconnect.
+- Ticket tests: expiry, single use, wrong project, wrong user.
+- Compaction tests: snapshot plus tail replay equals the pre-compaction state.
+
+## Related requirements
+
+- `COL-01` to `COL-06` in [Requirements](./requirements)
+- Acceptance criteria `AC-COL-01`, `AC-COL-02`, `AC-COL-03`

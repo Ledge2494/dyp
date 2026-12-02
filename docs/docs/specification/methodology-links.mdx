@@ -1,0 +1,410 @@
+---
+title: Methodology links
+sidebar_position: 5
+description: How one project graph feeds every view, with the WBS + OBS to RACI derivation as the reference example.
+---
+
+# Methodology links
+
+DYP does not maintain six independent documents. It maintains one project graph and
+projects it into six methodologies. Links are therefore **rules over shared
+identifiers and parent pointers**, not synchronization jobs between diagrams.
+
+## Link map
+
+```mermaid
+flowchart LR
+  WBS["WBS items\n(summaries, work packages, milestones)"]
+  OBS["OBS units\nand managers"]
+  MEM["Members\nand assignments"]
+  DEP["Dependencies"]
+  EST["PERT estimates\nO / M / P"]
+  FMEA["Failure modes"]
+
+  WBS --> GANTT["Gantt"]
+  DEP --> GANTT
+  WBS --> PERT["PERT network"]
+  DEP --> PERT
+  EST --> PERT
+  PERT -. "expected durations" .-> GANTT
+  WBS --> RACI["RACI matrix"]
+  OBS --> RACI
+  MEM --> RACI
+  RACI -. "R holders" .-> GANTT
+  WBS --> FMEA
+  FMEA -. "action promotion" .-> WBS
+```
+
+The only stored cross-methodology values are **explicit user decisions**: manual RACI
+rows, an item's owning unit, OBS managers, estimates, dependencies, and the project's
+chosen overlap policy. Everything else is recomputed.
+
+The Gantt and PERT are **two projections of one precedence graph**, not two models
+kept in sync. PERT contributes three-point estimates and their variance; the Gantt
+contributes the calendar and the schedule projection. Dependencies are shared. The
+RACI contributes the set of responsible members that drives the optional
+responsibility-overlap policy described below.
+
+## WBS and OBS to RACI
+
+This is the reference derivation. It must be explainable: every cell shows where it
+came from.
+
+### Inputs
+
+- Active work packages from the WBS (leaf items of kind `work_package`).
+- Each package's owning OBS unit: `item.org_unit_id`, or the nearest ancestor with an
+  owner when the item has none.
+- The owning unit's manager and active members.
+- Explicit assignments with roles R, A, C, or I.
+- Project settings for derivation.
+
+### Algorithm
+
+```text
+for each active work package p:
+    unit = nearest_owner_unit(p)              # may be null
+    derived = empty map member -> set(roles)
+
+    if unit is not null and unit.manager_id is not null and raci.auto_accountable:
+        derived[unit.manager_id].add(A)
+
+    explicit = assignments[p]                 # stored explicit/imported rows
+    for a in explicit:
+        derived[a.member_id] = {a.role}       # explicit role wins for that member
+
+    if no R in derived and unit is not null and raci.inherit_responsible:
+        for m in active_members(unit):
+            if m.id != unit.manager_id or raci.manager_is_responsible:
+                derived[m.id].add(R)
+
+    row = resolve(derived, explicit)           # manual role wins per member
+    flag if row has zero A or zero R
+```
+
+Resolution rules:
+
+1. A member may hold several roles in one row; roles are displayed as a sorted set
+   (`A,R`).
+2. A manual assignment for `(package, member)` supersedes the derived role for that
+   member only. Removing the manual row restores derivation.
+3. If more than one accountable remains after resolution, the row is flagged as a
+   conflict; DYP does not silently pick one.
+4. Consulted and Informed are **never inferred**. They are explicit only.
+5. Members are ordered by member ID so exports and screenshots are deterministic.
+
+### Provenance
+
+Every cell carries a provenance token so the UI can explain itself:
+
+| Token | Meaning |
+|---|---|
+| `derived:manager` | Accountable because the member manages the owning unit |
+| `derived:unit_member` | Responsible because the member belongs to the owning unit |
+| `explicit` | Assigned by a user and stored as an assignment |
+| `manual_override` | Explicit entry that replaced a derived role |
+| `inherited_unit` | Owning unit came from an ancestor item |
+
+Hovering a cell shows the token and the unit that produced it. The RACI export can
+include provenance as a comment column.
+
+### Worked example
+
+Project structure:
+
+- Work package `1.2 Requirements` has no owner of its own; its parent `1 Discovery`
+  is owned by unit **Analysis**.
+- Unit Analysis has manager **Alice** and members **Bob** and **Carol**.
+- The user explicitly assigns **Bob** as Responsible and **Dana** as Consulted.
+
+Result with defaults (`auto_accountable=true`, `inherit_responsible=true`,
+`manager_is_responsible=false`):
+
+| Member | Roles | Provenance |
+|---|---|---|
+| Alice | A | `derived:manager` (unit inherited from `1 Discovery`) |
+| Bob | R | `manual_override` of derived unit membership |
+| Carol | R | `derived:unit_member` |
+| Dana | C | `explicit` |
+
+Alice does not also become Responsible because `manager_is_responsible` is false.
+Turning it on adds R for Alice. Removing Bob's explicit row returns him to
+`derived:unit_member`.
+
+### Recompute triggers
+
+| Change | Recomputed |
+|---|---|
+| Item parent, item owner, or item deletion | Rows for that item and its descendants |
+| OBS parent, unit manager, unit membership | Rows for packages owned by the unit and its descendant units |
+| Member activation or deactivation | Rows referencing that member |
+| Assignment create/update/delete | That row only |
+| Derivation setting change | All rows |
+
+The client keeps a derivation cache keyed by document revision plus a structural
+hash of the inputs. If the hash is unchanged, the matrix is reused. Rows are computed
+lazily for the visible viewport when the matrix is large.
+
+### Configuration
+
+| Key | Default | Effect |
+|---|---|---|
+| `raci.auto_accountable` | `true` | Derive A from the owning unit's manager |
+| `raci.inherit_responsible` | `true` | Derive R from active unit members when no explicit R exists |
+| `raci.manager_is_responsible` | `false` | Allow the manager to also receive derived R |
+| `raci.require_accountable` | `true` | Flag rows without A as errors instead of warnings |
+| `raci.include_summaries` | `false` | Also derive rows for summary items (not recommended) |
+
+## PERT and Gantt: one network, two layers
+
+PERT does **not** own a separate network, and it does **not** use dates. The precedence
+graph — work packages, milestones, dependency types, and lags — is the same graph in
+both views. PERT is the duration layer: it reads estimates and dependency edges and
+returns expected durations, duration float, and the logical critical path. The Gantt is
+the calendar layer: it consumes those durations (when PERT is active) and assigns
+planned dates using the calendar and constraints. No date is computed by PERT.
+
+```mermaid
+flowchart LR
+  WBS["Work packages<br/>and milestones"]
+  DEP["Dependencies<br/>and lags"]
+  EST["PERT estimates<br/>O / M / P"]
+  PERT["PERT duration layer<br/>expected duration, duration float,<br/>logical critical path, probability"]
+  SRC{"Active duration<br/>source"}
+  CAL["Calendar and<br/>constraints"]
+  G["Gantt<br/>dates, bars, schedule float"]
+  P["PERT view<br/>durations only, no dates"]
+
+  WBS --> PERT
+  DEP --> PERT
+  EST --> PERT
+  PERT --> P
+  PERT --> SRC
+  SRC --> G
+  CAL --> G
+  WBS --> G
+  DEP --> G
+```
+
+### What each layer owns
+
+| Input or output | PERT | Gantt | Rule |
+|---|---|---|---|
+| Work items and parent structure | Nodes | Bars | Summaries are not scheduled; work packages and milestones are nodes |
+| Dependencies and lags | Same edges | Same edges | A PERT-specific edge does not exist; adding or removing an edge changes both views |
+| O/M/P estimates | Always used | Used when `duration_source = pert` | PERT is the only place expected duration and variance are derived |
+| Expected duration and variance | Output | Input when active | Gantt never recomputes the three-point estimate |
+| Duration float and logical critical path | Output | Input when active | Computed from durations and dependencies only, with no calendar |
+| Calendar and constraints | Never read | Applied | Only the Gantt assigns dates |
+| Planned dates | Never produced or shown | Output | PERT displays durations, not dates |
+| Schedule float | Not applicable | Output | May differ from duration float after calendar/constraint effects |
+| Critical path | Logical duration path | Uses the PERT path when active; flags any schedule-critical difference | The Gantt must not silently redefine the PERT path |
+| PERT notation | AON or AOA drawing | Not applicable | Drawing only, never a scheduling input |
+
+### Duration flow
+
+With `duration_source = pert`, the Gantt bar length is the PERT expected duration,
+rounded to whole working days as described in [Scheduling](./scheduling). A change to
+`O`, `M`, or `P` changes the expected duration and the PERT logical critical path first;
+the Gantt then moves bars and dates through its calendar. With `duration_source =
+manual`, the Gantt uses manually entered durations and the PERT view displays a banner:
+**PERT estimates are not applied to this schedule**. The PERT probability panel still
+evaluates the expected-duration network, because a probability computed from manual point
+durations would be meaningless; the panel says which network it used.
+
+PERT probability is requested as a **target duration** in working days, never as a
+target date. The number is a **critical-path estimate**, not a promise about the whole
+project. Its variance model assumes independent activity durations; shared resources,
+including the responsibility overlaps described below, violate that assumption.
+
+### Worked example
+
+Work package A has `O = 2`, `M = 4`, `P = 12` days, so the expected duration is 5 days
+and the standard deviation is 1.667 days. A finish-to-start dependency links A to B.
+
+- The PERT view shows A with a 5.0-day expected duration and a duration critical path;
+  it shows no calendar dates. B's PERT duration is independent of any start date.
+- With `duration_source = pert`, A is a 5-day Gantt bar. B starts on the next working
+  day after A once the Gantt applies the calendar.
+- With `duration_source = manual`, A keeps its manual bar. The PERT view still shows
+  `5.0` expected days and flags that the estimates are not applied.
+- Raising `P` to 18 changes the expected duration to 5.7 days; the Gantt applies 6
+  days, and B moves with it. No PERT dates are stored.
+
+A dependency may connect work packages and milestones. Dependencies touching a summary
+are rejected because summary dates are derived.
+
+The same network can be drawn in either PERT notation: **activity-on-node** (the default)
+or **activity-on-arrow** (the classic event/step presentation common in French material).
+The project setting `pert_notation` selects the drawing; it never changes the graph,
+dates, float, or critical path. AOA is read-only and is available only while every
+dependency is finish-to-start with zero lag. See
+[Localization and notation](./localization).
+
+## RACI to Gantt: responsibility overlaps
+
+The RACI matrix says who is responsible; the Gantt says when the work happens. DYP
+combines them to expose the common planning failure where one person is responsible for
+two tasks at the same time. This is a **responsibility check**, not a general resource
+leveling engine.
+
+### What counts as an overlap
+
+A conflict exists when two scheduled work packages:
+
+1. share at least one member whose resolved RACI role includes **R**, and
+2. have at least one working day in common, using the project calendar.
+
+Rules:
+
+- Only `R` counts. `A`, `C`, and `I` are not workload signals. A member who holds both
+  `A` and `R` counts through the `R`.
+- Derived, explicit, and imported `R` entries all count. A member inherited from the
+  owning OBS unit is as responsible as one assigned explicitly or by an importer.
+- `allocation_pct` is informational in 1.0 and does not suppress or weight the warning.
+  Two half-time assignments on the same day still count as an overlap; the user can
+  judge whether the combined load is workable.
+- Granularity is one working day. A task finishing on day 5 and another starting on day
+  5 overlap on day 5.
+- Only work packages are checked. Milestones have no RACI row; summaries roll up dates
+  and are not scheduled.
+
+Detection is deterministic: group work packages by responsible member, sweep their
+scheduled intervals by start, finish, and item ID, and emit each overlapping pair once.
+The `R`-holder set comes from the same derivation described above.
+
+### Policy choices
+
+| Policy | Meaning | Schedule effect |
+|---|---|---|
+| `ask` | Prompt when overlaps are found | A provisional warning-only schedule is shown until the user chooses |
+| `prevent` | Put tasks with a shared responsible member one after the other | A derived resource-constrained schedule; dates may move later |
+| `warn` | Keep the dates and show a discrete overlap indicator | No date change; warnings only |
+
+`ask` is the default. It is a real stored value, not "unset": a project that keeps
+`ask` prompts again the next time the Gantt is generated with conflicts. The dialog is
+described in [Desktop client](./client).
+
+### Prevent overlaps
+
+`prevent` is a deterministic, best-effort sequencing pass:
+
+```text
+normal = forward_pass(project)                    # early starts used as priority keys
+order = topological_order(work_packages,
+                          tie_break=(normal.early_start, wbs_position_path, item_id))
+busy = map member -> last_finish_index             # initially empty
+scheduled = map item -> (start, finish)
+
+for task in order:
+    ready = dependency_ready(task, scheduled, normal.project_start)
+    for member in responsible_members(task):
+        if member in busy:
+            ready = max(ready, busy[member] + 1)
+    task.start = apply_hard_constraints(task, ready)
+    task.finish = task.start + task.duration - 1
+    if task.start < ready:
+        unresolved.append(task)                    # a hard date pulled it earlier
+    scheduled[task] = (task.start, task.finish)
+    for member in responsible_members(task):
+        busy[member] = task.finish
+
+recompute_float_and_critical_path()
+```
+
+`dependency_ready` evaluates every incoming edge against the already scheduled
+predecessor, using the same formulas as the normal pass: `FS = pred.finish + lag + 1`,
+`SS = pred.start + lag`, `FF = pred.finish + lag - duration + 1`, and
+`SF = pred.start + lag - duration + 1`.
+
+- **Order**: topological, so a predecessor is placed before its successors. Ties break
+  by normal early start, then WBS position path, then item ID. The order is stable
+  across clients and runs.
+- **Dependencies remain valid**: because the serial pass evaluates the real dependency
+  formulas, delaying a predecessor also delays SS/FF/SF successors. The pass does not
+  merely append tasks after a frozen normal schedule.
+- **Multiple responsible members**: the task waits until every `R` member is free and
+  then occupies all of them. This is conservative; it favors a simple, explainable
+  rule over an optimizer.
+- **No stored dependencies**: sequencing exists only in the derived schedule. Toggling
+  the policy never edits the dependency list, never creates fake arrows in exports, and
+  never changes the WBS.
+- **Constraints still win**: `MSO`, `MFO`, `FNLT`, and an existing deadline may pull a
+  task earlier than resource readiness or make a delay impossible. DYP keeps the hard
+  constraint, reports the unresolved overlap in `unresolved_overlaps`, and does not
+  silently claim that the plan is conflict-free. "Prevent" is a policy, not a guarantee.
+- **Consequences are visible**: the project finish, float, and critical path are
+  recomputed after sequencing. Bars that moved because of the policy carry a
+  responsibility-sequence badge, and a report lists the shifts.
+- **Bounded scope**: no `allocation_pct` arithmetic, no cost optimization, no resource
+  calendars, and no multi-project leveling. Full leveling remains post-1.0.
+
+### Warn only
+
+`warn` leaves every date untouched. Both bars receive a small amber overlap marker, the
+item row shows the same icon, and the tooltip names the member, the other task, and the
+shared working days. The status bar shows a count of overlaps, and the integrity panel
+adds a warning per conflicting pair. The tooltip states that the overlap **may cause
+delay**. Colour is never the only signal: the marker has an icon, a label, and a
+screen-reader description. Warnings do not block editing or export; they are advisory,
+because the user may accept the risk or resolve it outside DYP.
+
+### Persistence and defaults
+
+The two checkboxes in the choice dialog are independent:
+
+| Dialog choice | Stored in | Scope |
+|---|---|---|
+| **Use as default for this project** | `meta.project.settings.resource_overlap_policy` in the document | Shared with every collaborator and survives reopen; values are `prevent` or `warn` |
+| **Use as default for future projects** | The user's client settings | Applies to projects that user creates later; it does not rewrite existing projects or other users' settings |
+| Neither checked | Session only | The next Gantt generation with conflicts prompts again |
+
+A project's stored value is authoritative for that project. A new project starts from
+the creating user's default; if that user has none, the server's
+`defaults.resource_overlap_policy` seeds it; otherwise it starts as `ask`. Reset the
+project value to `ask` from the Gantt toolbar to make the prompt return. The choice is
+a scheduling input, so changing it invalidates the derived schedule for every connected
+client, just like a calendar or dependency change.
+
+## FMEA to WBS
+
+A failure mode belongs to a work item. Two links are supported:
+
+1. **Action promotion**: the mitigation action becomes a work package. DYP creates it
+   under the failed item's parent (or as a child when the failed item is a summary),
+   copies the action text as the name, copies the owner and due date, and records
+   `failure_mode.promoted_item_id`. The action is idempotent: promoting twice offers to
+   open the existing item.
+2. **Risk rollup**: the maximum RPN of descendants is shown on summaries as a risk
+   indicator. This is display-only and not stored. Because the O/S/D scale is shared
+   across the project, the maximum and its normalized percentage remain comparable
+   across work packages; changing the scale or criticality bands recolours the
+   heatmap but does not rewrite scores or the rollup.
+
+## Integrity checks across links
+
+| Check | Severity | Message |
+|---|---|---|
+| Work package has no owning unit | Warning | "No OBS owner; RACI accountability cannot be derived" |
+| Owning unit has no manager | Warning | "Unit has no manager; row has no accountable" |
+| RACI row has no A | Error when `require_accountable` | "No accountable member" |
+| RACI row has no R | Error | "No responsible member" |
+| More than one A in a row | Error | "Conflicting accountable members" |
+| Failure mode references a missing item | Error | "Orphan failure mode" |
+| Dependency endpoint is a summary | Error | "Summaries cannot be scheduled" |
+| Promoted action item was deleted | Warning | "FMEA action points to a deleted item" |
+| Same `R` member on overlapping tasks, `warn` policy | Warning | "Alice is responsible for 'Design' and 'Review' on 3–5 March" |
+| Same `R` member on overlapping tasks, `prevent` policy but a hard constraint blocks the shift | Warning | "Overlap could not be prevented without violating 'Must finish on'" |
+
+The integrity panel groups findings by methodology and offers navigation to the
+offending element. Cross-link checks run on every derived snapshot; they never block
+offline editing, but they block export when configured as errors.
+
+## Related requirements
+
+- `LINK-01` to `LINK-06` in [Requirements](./requirements)
+- RACI acceptance criterion `AC-RACI-01`
+- PERT/Gantt criterion `AC-LINK-02`
+- PERT notation criterion `AC-PERT-02`
+- Responsibility-overlap criteria `AC-GANTT-03` to `AC-GANTT-05`
+- FMEA acceptance criteria `AC-FMEA-01` to `AC-FMEA-04`

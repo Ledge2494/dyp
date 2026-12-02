@@ -1,0 +1,282 @@
+---
+title: Security
+sidebar_position: 14
+description: Threat model, authentication and authorization, import hardening, audit, accepted risks, and deployment hardening for self-hosted DYP.
+---
+
+# Security
+
+DYP is self-hosted software for a team. The security model assumes the operator
+controls the server, the network path is protected by TLS, and project members are
+trusted with the data of projects they can access. It does not assume imported files
+are safe.
+
+## Trust boundaries
+
+```mermaid
+flowchart LR
+  USER["Team member\n(desktop client)"] -->|"HTTPS / WSS"| PROXY["TLS reverse proxy"]
+  PROXY -->|"loopback HTTP"| SERVER["DYP server"]
+  ADMIN["Administrator\n(SSH / local)"] --> SERVER
+  SERVER --> META[("Metadata SQLite")]
+  SERVER --> DOCS[("Per-project ystores")]
+  SERVER --> BLOB[("Blob backend\nfs / FTP / S3")]
+  FILE["Imported file\n(untrusted)"] --> SERVER
+```
+
+| Boundary | Crossing | Control |
+|---|---|---|
+| Internet to proxy | TLS | Valid certificate, modern protocols, HSTS at the proxy |
+| Proxy to server | Loopback HTTP | Bind to `127.0.0.1`; firewall the server port |
+| Client to API | Bearer token | Short-lived access token, server-side ACL |
+| Client to collaboration | One-time ticket | Ticket bound to user, project, role; single use |
+| File to parser | Untrusted bytes | Size, depth, entity, XML, and project-file limits |
+| Server to blob backend | Credentials | Environment variables, TLS, least-privilege keys |
+| Administrator to server | SSH | Keys, unprivileged account, sudo only for service management |
+
+## Assets
+
+- Project content: plans, assignments, risks, comments, attachments.
+- Account data: usernames, display names, emails, password hashes.
+- Secrets: token signing key, refresh tokens, FTP/S3 credentials.
+- Backups and exports, which contain the same data as the live system.
+- Audit records.
+
+## Authentication
+
+- Passwords are hashed with **Argon2id** using `time_cost=3`, `memory_cost=65536`
+  KiB, `parallelism=4`, and a per-password salt. Parameters are stored with the hash so
+  they can be raised later; a successful login rehashes when parameters are below the
+  current policy.
+- Minimum password length is 12 characters. A compromised-password list is checked.
+  There is no forced periodic rotation and no composition rule beyond length.
+- Access tokens are signed JWTs valid for 60 minutes. The signing key is random, at
+  least 32 bytes, stored with `0600` permissions, and supports rotation with a key ID.
+- Refresh tokens are opaque 32-byte random values, stored as SHA-256 hashes, rotated on
+  every use, and grouped into families. Reuse of a rotated token revokes the whole
+  family and raises an audit event.
+- Refresh tokens last 30 days. Logout revokes the presented token; "revoke all
+  sessions" revokes every family for the user.
+- Failed logins are limited to 5 per 15 minutes per username and per IP. The account
+  locks for 15 minutes; responses do not reveal whether the username exists.
+- Administrators can reset a password with a one-time token that expires in 30 minutes
+  and is invalidated by use or by a new reset.
+- WebSocket connections do not carry the access token. A short-lived, single-use
+  ticket is minted over authenticated REST, bound to the user, project, and role.
+
+## Authorization
+
+- Roles are `owner`, `editor`, and `viewer` per project, plus a global `is_admin` flag.
+- Roles are read from the database on every request; they are not embedded in tokens,
+  so a demotion takes effect immediately for REST and on the next WebSocket message.
+- Every endpoint checks membership and role server-side. The client's UI state is
+  never trusted.
+- Viewers cannot send document updates; the WebSocket adapter drops them and closes
+  after repeated attempts. Viewers also cannot comment, import, or upload. A viewer
+  **can** export locally: export renders data the viewer can already read and has no
+  server-side authorization step.
+- Only owners manage members and archive projects. Only administrators manage users,
+  backups, audit, and sessions.
+- Object access always verifies that the object belongs to a project the caller can
+  see; identifiers are UUIDs, but knowing an ID grants nothing.
+- There is **no field-level permission**. A viewer sees the entire project document,
+  including comments and risks. Roles are not a confidentiality boundary between
+  members of one project.
+
+| Capability | Owner | Editor | Viewer | Admin |
+|---|---|---|---|---|
+| Read project | Yes | Yes | Yes | Only if member |
+| Edit document | Yes | Yes | No | Only if member |
+| Comment | Yes | Yes | No | Only if member |
+| Local export (images, PDF, XLSX, `.dyp`, MSPDI, JSON, CSV) | Yes | Yes | Yes | Only if member |
+| Import/upload attachments | Yes | Yes | No | Only if member |
+| Server CLI export | Yes | Yes | No | Yes |
+| Manage members | Yes | No | No | No |
+| Archive/delete project | Yes | No | No | No |
+| Manage users | No | No | No | Yes |
+| Backups, audit, sessions | No | No | No | Yes |
+
+## Threat model and mitigations
+
+| Threat | Example | Mitigation |
+|---|---|---|
+| Credential stuffing | Reused passwords | Argon2id, rate limits, lockout, breach-list check |
+| Token theft | Malware reads a stored token | Short access TTL, OS keyring storage, TLS, revoke sessions, refresh rotation with reuse detection |
+| Session hijack via ticket | Leaked WebSocket URL | 60-second single-use tickets, never logged, bound to project and role |
+| Privilege escalation | Viewer crafts update frames | Server-side role check, inbound frame filter, tests for every endpoint |
+| IDOR | Guessing another project ID | Membership check on every object access |
+| Malicious import | XXE, billion laughs, malformed SQLite, oversized BLOB | Hardened parser, DTD rejection, size and depth limits, read-only SQLite validation, hash and schema checks |
+| Path traversal | Attachment name with `..` | Content-addressed storage keys; untrusted names never become paths |
+| SQL injection | Crafted query parameter | Parameterized SQLAlchemy statements; no string-built SQL |
+| XSS in exports | HTML in notes | JSON returned as data; no HTML rendering of project text; spreadsheet cells are written as literal strings |
+| Spreadsheet formula injection | A task titled `=HYPERLINK(...)` or a pasted note beginning `=`, `+`, `-`, or `@` | CSV/XLSX exporters neutralize leading formula characters; no hyperlinks are created from project text; values are written, not formulas |
+| Export data spill | A user writes a PDF or XLSX containing risks or assignments | Every member, including a viewer, can export locally; the file is written to a user-chosen path and is outside DYP access control once created. This is an accepted risk, not a server permission |
+| Denial of service | Huge message, many rooms, login flood | Message and rate limits, room cap, request limits, proxy rate limiting |
+| Data disclosure in logs | Tokens or passwords logged | Redaction list, tested; bodies and query strings excluded |
+| Backup theft | Copied data directory | Filesystem permissions, encrypted volume or S3 SSE, restricted backup access |
+| Repudiation | Disputed change | Append-only audit log with actor, IP, request ID |
+| Supply-chain compromise | Malicious dependency | Lockfile with hashes, audit in CI, pinned versions, signed releases |
+| Malicious plugin | A plugin reads tokens or rewrites the project | Plugins are client-only, disabled by default, and require an explicit allowlist; they are trusted code, not a sandbox. The server never loads them. |
+| Plugin-triggered disclosure | A project file names a plugin that exfiltrates data | Project data cannot cause plugin discovery or installation; only the local allowlist plus `plugins.enabled` can load code |
+| Graphviz process abuse | A crafted label or huge graph exhausts the client | Fixed `dot -Tjson` invocation, stdin only, escaped labels, node cap, timeout, kill on timeout, layered fallback |
+| Malicious extension data | Crafted records crash a plugin | Server and core treat extensions as opaque, enforce document/size limits, and a plugin failure is isolated to its tab |
+| Lost device | Laptop with cached projects | Full-disk encryption, logout clears tokens, optional cache clearing |
+
+## Audit
+
+Audited events include: login success and failure, logout, password change and reset,
+user create/deactivate, project create/archive/restore/delete, member add/change/remove,
+role change, server CLI import and export, attachment upload/delete, backup create/restore,
+WebSocket connect/disconnect, permission denial, and configuration changes made through
+the TUI or CLI.
+
+Each record contains timestamp, actor ID, project ID when applicable, action, target
+type and ID, request ID, and source IP. The application exposes no update or delete
+path for audit rows. The log is stored in the metadata database; an operator with file
+access can alter it, so it is **not tamper-evident**. Tamper-evident logging is a
+post-1.0 consideration.
+
+## Export safety
+
+- Every export — images, PDF, XLSX, `.dyp`, MSPDI, JSON, and CSV — is generated by the
+  desktop client from a frozen snapshot on the user's machine. It is not uploaded, does
+  not pass through the server, and cannot be recorded in the server audit log. Only
+  `dyp-server project export` is server-side and audited.
+- Because every member can read the project and every client can render it, local
+  export has no separate role check. Exporting a viewer's readable data is an accepted
+  capability, not an escalation.
+- The exporter neutralizes spreadsheet formula prefixes in CSV and XLSX, does not
+  create hyperlinks or external links from project text, and does not include tokens,
+  cookies, or server credentials.
+- A plugin-provided custom renderer is trusted client code and can read the same
+  snapshot as the module. It is not a sandbox; only allowlisted plugins load.
+- Exported files may contain the full project data visible in the chosen scope. Teams
+  that treat exports as sensitive should control the destination directory and endpoint
+  storage; DYP cannot revoke a file after it is written.
+
+## Logging and error handling
+
+- Structured logs never include passwords, tokens, ticket values, authorization
+  headers, S3 secrets, or document bodies.
+- Client-facing errors use stable codes and safe messages. Stack traces stay in the
+  server log, correlated by `request_id`.
+- The TUI's log viewer shows the same redacted stream.
+- Debug logging that could include payloads is opt-in, documented as sensitive, and
+  never enabled by default.
+
+## Imported and uploaded content
+
+- MSPDI parsing uses a non-validating, non-networked parser with entity resolution
+  disabled; documents with a `DOCTYPE` are rejected.
+- Input limits: 20 MiB XML, depth 100, 500,000 elements, 1 MiB text per element.
+- `.dyp` project files are opened read-only and immutable, with application-ID,
+  schema, integrity, row-count, and per-attachment hash checks. Oversized files and
+  attachments are rejected before import. There is no decompression or extraction step.
+- Attachments are served with `Content-Disposition: attachment` and
+  `X-Content-Type-Options: nosniff`; DYP never renders uploaded HTML or executes
+  uploaded files.
+- Antivirus scanning is not built in. Operators may scan the blob backend; the
+  documentation states that uploads are untrusted.
+
+## Plugins and diagram layout
+
+Plugins are optional client code and execute with the user's privileges. They are not
+sandboxed, and the security boundary is consent: `plugins.enabled` is false by default,
+the manifest ID must appear in `plugins.allow`, and the API version must match. Opening
+a project, importing a `.dyp`, or syncing a document never causes a plugin to load or
+install. The server, TUI, CLI, and importers do not import plugin code; extension data
+is stored and returned opaquely.
+
+The Graphviz process is a local rendering dependency, not a parser of project files.
+DYP builds DOT from stable IDs and escaped labels, sends it on stdin, invokes `dot`
+without a shell, caps node count and execution time, and discards invalid geometry.
+Labels are never interpreted as paths, URLs, or commands. If `dot` is unavailable, the
+layered fallback is used and no project data changes.
+
+Extension records are untrusted input to the plugin that owns them. Core validation
+does not interpret them, and a malformed record must be caught by the plugin or shown
+as an error in its tab; it must not corrupt core entities. The document limit and
+namespace quotas bound storage.
+
+## Secrets and key management
+
+| Secret | Storage | Rotation |
+|---|---|---|
+| Token signing key | Config file mode `0600` or environment | Rotate with key ID; old key verifies until expiry |
+| Refresh tokens | SHA-256 hashes in metadata DB | Rotated every use; family revocation |
+| FTP password | Environment variable | Operator-managed |
+| S3 credentials | Environment, instance role, or credentials file | Operator-managed |
+| TLS private key | Reverse proxy, not the DYP server | Proxy-managed |
+
+The server refuses to start if the signing key is missing, world-readable, or shorter
+than 32 bytes. Secrets are never written to the data directory or to logs.
+
+## Transport and deployment hardening
+
+- Bind the server to loopback and expose it only through a TLS reverse proxy, unless
+  the deployment is a trusted isolated LAN and the operator accepts plaintext.
+- Set `server.public_url` to the external HTTPS URL; the server warns when bound to a
+  non-loopback address with an `http` public URL.
+- Run as an unprivileged user with a `0700` data directory and `0640` configuration.
+- Use the systemd hardening options from [Server](./server): `NoNewPrivileges`,
+  `PrivateTmp`, `ProtectSystem`, and an explicit writable path.
+- Disable OpenAPI endpoints in production (`server.expose_openapi = false`).
+- Firewall the server port; allow only the proxy and SSH.
+- Keep the server and its dependencies updated; review advisories before each release.
+- Back up encryption keys separately from backups, or the restore is impossible.
+
+## Supply chain
+
+- Dependencies are locked in `uv.lock` with hashes and installed with `--frozen`.
+- CI runs `pip-audit` (or `uv audit`) and fails on known critical vulnerabilities in
+  runtime dependencies.
+- Dependency updates go through review; no automatic merge of major versions.
+- Release artefacts are built from tags in CI, checksummed, and signed where the
+  platform supports it.
+- SBOM generation is planned after 1.0.
+- PyInstaller bundles are scanned before release; UPX is not used.
+
+## Accepted risks for 1.0
+
+| Risk | Why accepted | Mitigation available |
+|---|---|---|
+| No end-to-end encryption | The server must persist and index project data; key management for teams is a separate design | TLS, disk encryption, trusted operator |
+| No MFA | Scope control for 1.0 | Long passwords, rate limits; MFA planned |
+| No SSO/OIDC | Local accounts first | Auth provider interface reserved |
+| Administrator can read all data | Self-hosted trust model | Restrict admin accounts, audit actions |
+| No tamper-evident audit | Complexity | External log shipping can be added |
+| No antivirus | Deployment-specific | ICAP scanner or endpoint protection |
+| Compromised client host can steal tokens | Client security is host security | Keyring, short TTL, revocation |
+| Viewer sees the whole project | Simplifies the document model | Split projects if confidentiality is required |
+| Plugins are not sandboxed | A useful plugin API that renders custom Qt views needs broad client access; a process sandbox is a separate project | Allowlist only trusted code, keep plugins disabled by default, never load from a project, audit plugin source |
+| Bundled Graphviz expands the client attack surface | It is a well-maintained native dependency needed for layout | Pin the version, verify checksums, ship notices, keep the fallback, update with the client |
+
+## Security testing
+
+- An authorization matrix test exercises every endpoint and WebSocket action for
+  anonymous, viewer, editor, owner, and admin.
+- Parser tests cover XXE, billion laughs, deep nesting, malformed SQLite project files,
+  wrong application IDs, hash mismatches, and oversized BLOBs.
+- Token tests cover expiry, rotation, reuse detection, revocation, and wrong-project
+  tickets.
+- A secrets scan runs in CI; fixtures must not contain real credentials.
+- Dependency audit runs in CI and on a schedule.
+- A manual deployment review checks TLS, file permissions, bind address, and backup
+  access before a release.
+- Penetration testing is recommended before exposing a deployment to the internet.
+
+## Incident response
+
+1. Revoke the affected user's sessions and rotate the token signing key if tokens may
+   be forged.
+2. Review audit events and server logs for the affected period.
+3. Restore from a verified backup if data integrity is in doubt; clients discard local
+   history for restored projects.
+4. Rotate FTP/S3 credentials if the blob backend may be compromised.
+5. Document the incident and the changes made; update this page if a control failed.
+
+## Related requirements
+
+- `NFR-06` to `NFR-10` and `NFR-14` in [Requirements](./requirements)
+- Token and endpoint details in [API](./api)
+- Permission enforcement in [Collaboration](./collaboration)

@@ -1,0 +1,488 @@
+---
+title: File formats
+sidebar_position: 3
+description: The single-file .dyp project, document JSON schema, scalar conventions, CSV and rendered exports, determinism, and compatibility rules.
+---
+
+# File formats
+
+DYP has one canonical document model and several ways to leave the application: the
+single-file `.dyp` project, plain document JSON, CSV tables, and rendered view/table
+exports. MSPDI is covered separately in [Interoperability](../specification/interoperability).
+
+| Format | Direction | Contains | Use |
+|---|---|---|---|
+| `.dyp` | Import and export | Manifest, document, attachments in one SQLite database | Sharing and backup of one project |
+| Document JSON | Advanced import/export | Stored document only; no attachments | Review, scripting, diffing; not a full project transfer |
+| CSV | Export only | One table per file | Spreadsheets and reports |
+| PNG / JPEG / WEBP / PDF | Export only | One rendered diagram or table | Reports, reviews, documentation |
+| XLSX | Export only | One table per workbook | Spreadsheet analysis and sharing |
+| MSPDI | Import and export | Schedule subset | MS Project and ProjectLibre |
+
+Derived values — schedule dates, floats, WBS codes, RACI provenance, RPN, normalized risk, and criticality bands — are not
+stored in the document. They are recomputed on import, except in CSV where they are
+frozen as report columns.
+
+## The .dyp project file
+
+A `.dyp` file is **one SQLite 3 database**. There is no ZIP, no directory, no separate
+manifest file, and no attachment folder: copying `plan.dyp` copies the complete
+project, including attachments. Nothing is extracted to disk on import.
+
+```text
+plan.dyp                       # one SQLite 3 database, three tables
+├── manifest                   # exactly one row
+├── document                   # exactly one row: canonical document JSON
+└── attachments                # zero or more rows: metadata + bytes
+```
+
+The tables are the container; they are not files on disk. The format uses SQLite
+because DYP already depends on it, and SQLite provides atomic replacement, BLOB
+storage, and `PRAGMA integrity_check` without a second parser.
+
+```sql
+PRAGMA application_id = 0x44595031;  -- ASCII "DYP1"
+PRAGMA user_version = 1;
+
+CREATE TABLE manifest (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  format TEXT NOT NULL CHECK (format = 'dyp-project'),
+  version INTEGER NOT NULL,
+  app_version TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  project_name TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  document_sha256 TEXT NOT NULL,
+  attachment_count INTEGER NOT NULL,
+  attachment_total_bytes INTEGER NOT NULL,
+  content_id TEXT NOT NULL
+);
+
+CREATE TABLE document (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  json BLOB NOT NULL
+);
+
+CREATE TABLE attachments (
+  sha256 TEXT PRIMARY KEY CHECK (length(sha256) = 64),
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  data BLOB NOT NULL
+) WITHOUT ROWID;
+```
+
+### Manifest
+
+The single `manifest` row carries:
+
+| Column | Meaning |
+|---|---|
+| `format` | Exactly `dyp-project`. |
+| `version` | Container format version. A reader accepts versions up to its own and refuses newer ones. |
+| `app_version` | DYP version that wrote the file. Informational; never used for parsing decisions. |
+| `created_at` | Export timestamp, RFC 3339 UTC. |
+| `project_id`, `project_name` | Identity copied from `meta.project`; used for display before the document is parsed. A mismatch with the document is an error. |
+| `schema_version` | Document model version. It may be lower than the reader's; migration runs on import. A newer major version is refused. |
+| `document_sha256` | SHA-256 of the exact `document.json` bytes stored in the `document` row. |
+| `attachment_count`, `attachment_total_bytes` | Must equal the number and total size of `attachments` rows. |
+| `content_id` | SHA-256 over `document_sha256` and the attachment descriptors `(sha256, size_bytes, content_type)`, sorted by digest. It identifies the logical project content independently of the SQLite file bytes. |
+
+Rules:
+
+- Exactly one `manifest` row and one `document` row. Zero or multiple rows are an
+  integrity error.
+- Every `attachments` row must have a lowercase SHA-256 digest matching its `data`
+  BLOB and `size_bytes`; the filename and content type are metadata, never paths.
+- Attachments are project-level files, not entities inside the document. The
+  `attachments` table and manifest counts are authoritative; an attachment row whose
+  BLOB is missing is an error, not a warning.
+- `content_id` is stable across exports of the same logical content. It excludes
+  `created_at` and `app_version`. Its exact input is the UTF-8 string
+  `dyp-project-content-v1\n`, followed by `document_sha256`, then one line per
+  attachment sorted by digest: `sha256\nsize_bytes\ncontent_type\n`. Hash that input
+  with SHA-256. Filenames are deliberately excluded; they are presentation metadata.
+
+### No sidecar files
+
+- Export builds the database in a temporary file beside the destination with
+  `journal_mode=OFF`, commits, fsyncs, and atomically replaces the destination.
+  A completed `.dyp` has no `-wal`, `-shm`, or `-journal` siblings.
+- Readers open the file with `mode=ro&immutable=1`, `PRAGMA query_only=ON`,
+  `PRAGMA trusted_schema=OFF`, and no extensions. A reader never writes to the file.
+- Limits: 100 MiB per attachment, 1.5 GiB total attachment bytes, 2 GiB per project file, and 10,000 attachments by
+  default. The writer and importer both enforce them; the limits are configurable.
+- The importer checks the application ID, `user_version`, `format`, `integrity_check`,
+  row counts, hashes, and document schema before applying anything. No decompression
+  step exists, so extraction and compression-ratio bug classes do not apply.
+
+### Document JSON
+
+The `document` row contains the canonical stored document as UTF-8 JSON. The same
+bytes can be exported as standalone `document.json`; that form has no manifest or
+attachments. The schema is shown below.
+
+```json
+{
+  "schema_version": 1,
+  "meta": {
+    "project": {
+      "id": "0192f3a1-7c2e-7a4b-9d3e-1b2c3d4e5f60",
+      "name": "Website migration",
+      "description": "Move the public site to the new platform",
+      "currency": "EUR",
+      "timezone": "Europe/Paris",
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-22T10:00:00Z",
+      "created_by": "0190aa00-0000-7000-8000-000000000001",
+      "settings": {
+        "duration_source": "manual",
+        "rollup_weight": "effort",
+        "resource_overlap_policy": "ask",
+        "pert_notation": "aon",
+        "fmea_scale_min": 1,
+        "fmea_scale_max": 10,
+        "fmea_thresholds": [
+          { "min_percent": 0, "color": "green", "label": "Low" },
+          { "min_percent": 20, "color": "yellow", "label": "Moderate" },
+          { "min_percent": 40, "color": "orange", "label": "High" },
+          { "min_percent": 60, "color": "red", "label": "Critical" }
+        ]
+      }
+    },
+    "calendar": {
+      "id": "0192f3a0-6f00-7b90-8c11-0a1b2c3d4e5f",
+      "name": "Standard",
+      "working_days": [1, 2, 3, 4, 5],
+      "weekend_days": [6, 7],
+      "weekends_are_days_off": true,
+      "hours_per_day": 8,
+      "days_off": [
+        {
+          "id": "0192f3a0-7a20-7c31-9f02-0a1b2c3d4e5f",
+          "label": "Christmas Day",
+          "kind": "annual_date",
+          "month": 12,
+          "day": 25,
+          "enabled": true
+        },
+        {
+          "id": "0192f3a0-8b30-7d42-a103-0a1b2c3d4e5f",
+          "label": "Team offsite",
+          "kind": "date",
+          "date": "2026-06-18",
+          "enabled": true
+        }
+      ],
+      "holiday_packs": [
+        { "pack_id": "fr", "enabled": false, "disabled_keys": [] }
+      ]
+    }
+  },
+  "extensions": {},
+  "items": [
+    {
+      "id": "0192f3a1-8a11-7c02-9e44-0a1b2c3d4e5f",
+      "parent_id": null,
+      "kind": "project",
+      "name": "Website migration",
+      "position": 0,
+      "duration_working_days": 0,
+      "percent_complete": 0,
+      "status": "in_progress",
+      "priority": "medium",
+      "deleted": false,
+      "extensions": {}
+    },
+    {
+      "id": "0192f3a1-8b22-7d13-8f55-1b2c3d4e5f60",
+      "parent_id": "0192f3a1-8a11-7c02-9e44-0a1b2c3d4e5f",
+      "kind": "work_package",
+      "name": "Content inventory",
+      "description": "List every page on the old site",
+      "position": 0,
+      "duration_working_days": 4,
+      "constraint_type": "ASAP",
+      "constraint_date": null,
+      "percent_complete": 25,
+      "actual_start": "2026-12-01",
+      "actual_finish": null,
+      "effort_minutes": 960,
+      "cost_minor": 0,
+      "estimate_optimistic_minutes": 960,
+      "estimate_likely_minutes": 1920,
+      "estimate_pessimistic_minutes": 5760,
+      "org_unit_id": "0192f3a2-1c33-7e24-9a66-2c3d4e5f6071",
+      "status": "in_progress",
+      "priority": "medium",
+      "deleted": false,
+      "extensions": {}
+    }
+  ],
+  "org_units": [
+    {
+      "id": "0192f3a2-1c33-7e24-9a66-2c3d4e5f6071",
+      "parent_id": null,
+      "name": "Analysis",
+      "code": "ANA",
+      "manager_id": "0192f3a3-2d44-7f35-8b77-3d4e5f607182",
+      "description": "",
+      "deleted": false
+    }
+  ],
+  "members": [
+    {
+      "id": "0192f3a3-2d44-7f35-8b77-3d4e5f607182",
+      "display_name": "Alice Martin",
+      "email": "alice@example.com",
+      "role_title": "Lead analyst",
+      "org_unit_id": "0192f3a2-1c33-7e24-9a66-2c3d4e5f6071",
+      "active": true,
+      "deleted": false
+    }
+  ],
+  "dependencies": [
+    {
+      "predecessor_id": "0192f3a1-8b22-7d13-8f55-1b2c3d4e5f60",
+      "successor_id": "0192f3a1-9c33-7e24-8a66-2c3d4e5f6071",
+      "type": "FS",
+      "lag_working_days": 0,
+      "deleted": false
+    }
+  ],
+  "assignments": [
+    {
+      "item_id": "0192f3a1-8b22-7d13-8f55-1b2c3d4e5f60",
+      "member_id": "0192f3a3-2d44-7f35-8b77-3d4e5f607182",
+      "role": "R",
+      "source": "explicit",
+      "allocation_pct": 50,
+      "deleted": false
+    }
+  ],
+  "failure_modes": [
+    {
+      "id": "0192f3a4-3e55-7a46-9c88-4e5f60718293",
+      "item_id": "0192f3a1-8b22-7d13-8f55-1b2c3d4e5f60",
+      "name": "Inventory misses legacy pages",
+      "effect": "Broken links after launch",
+      "cause": "No crawl of the old site",
+      "controls": "Peer review of the URL list",
+      "severity": 8,
+      "occurrence": 4,
+      "detection": 3,
+      "action": "Run a full crawler and diff the URL list",
+      "action_owner_id": "0192f3a3-2d44-7f35-8b77-3d4e5f607182",
+      "due_date": "2026-12-11",
+      "promoted_item_id": null,
+      "status": "open",
+      "deleted": false
+    }
+  ],
+  "comments": [],
+  "baselines": []
+}
+```
+
+The top-level `meta` object and the arrays mirror the document's shared maps. Every entity carries `deleted` so
+project files and merges preserve tombstones; exports from one project include only live
+records unless `--include-deleted` is used for diagnostics.
+
+### Entity fields
+
+- `meta.project`: `id`, `name`, `description`, `currency` (ISO 4217), `timezone`
+  (IANA), `created_at`, `updated_at`, `created_by`, and `settings`
+  (`duration_source`, `rollup_weight`, `resource_overlap_policy`, `pert_notation`,
+  `fmea_scale_min`, `fmea_scale_max`, `fmea_thresholds`).
+  The overlap policy is `ask`, `prevent`, or `warn`; it is a stored scheduling input,
+  not a derived result. `pert_notation` is `aon` or `aoa`; it selects the PERT drawing
+  and never changes schedule values. If `pert_notation` is absent from an older file,
+  it defaults to `aon`. The FMEA scale is one integer range for O, S, and D; it defaults
+  to 1–10 when absent. `fmea_thresholds` is an ordered array of 1–8 bands, each with
+  `min_percent` (0–99), a colour (`green`, `yellow`, `orange`, `red`), and a non-empty label; the
+  first band is 0%, bands are strictly increasing, and the last covers to 100%. If
+  `fmea_thresholds` is absent, the built-in four-band default is used.
+- `meta.calendar`: `id`, `name`, `working_days` (ISO weekday numbers, 1 = Monday),
+  `weekend_days` (ISO weekday numbers, default `[6, 7]`), `weekends_are_days_off`
+  (default `true`), `hours_per_day`, `days_off`, and `holiday_packs`. One calendar per
+  project in 1.0.
+- `days_off`: each entry has a UUIDv7 `id`, a non-empty `label`, `enabled`, and a
+  `kind`: `date` with `date`, `annual_date` with `month`/`day`, `easter_offset` with
+  `offset_days` (negative for before Easter Sunday), `nth_weekday` with
+  `month`/`weekday`/`ordinal` (1–5), or `last_weekday` with `month`/`weekday`.
+- `holiday_packs`: each entry has `pack_id` (`fr`, `gb`, `us`, `de`, `es`, `it`, `ch`),
+  `enabled`, and `disabled_keys` for individually disabled pack holidays. Unknown keys are preserved and ignored until a pack version defines them. A disabled
+  pack contributes no days but keeps its `disabled_keys`; absent or empty
+  `holiday_packs` means only user-defined days off apply. Pack definitions are bundled
+  resources, not stored in the project file.
+- A legacy `holidays` date array is accepted on import and converted to one-day
+  `days_off` entries; new writes always use `days_off`.
+- `items`: `id`, `parent_id`, `kind` (`project`, `summary`, `work_package`,
+  `milestone`), `name`, `description`, `position`, `duration_working_days`,
+  `constraint_type` (`ASAP`, `MSO`, `MFO`, `SNET`, `FNET`, `FNLT`), `constraint_date`,
+  `percent_complete`, actual dates, `effort_minutes`, `cost_minor`, the three
+  `estimate_*_minutes` values, `org_unit_id`, `status`, `priority`, `deleted`, and
+  `extensions`. Scheduled start, finish, float, and criticality are **not** stored.
+- `org_units`: `id`, `parent_id`, `name`, `code`, `manager_id`, `description`,
+  `deleted`.
+- `members`: `id`, `display_name`, `email`, `role_title`, `org_unit_id`, `active`,
+  `deleted`.
+- `dependencies`: composite key `predecessor_id` + `successor_id`, `type`
+  (`FS`, `SS`, `FF`, `SF`), `lag_working_days`, `deleted`.
+- `assignments`: composite key `item_id` + `member_id`, `role`
+  (`A`, `R`, `C`, `I`), `source` (`explicit` or `imported`), optional `allocation_pct`,
+  `deleted`. Derived RACI cells are not assignments; a stored row that replaces a
+  derived role is displayed with the computed `manual_override` provenance.
+- `failure_modes`: `id`, `item_id`, `name`, `effect`, `cause`, `controls`, `severity`,
+  `occurrence`, `detection` (each an integer within `fmea_scale_min` … `fmea_scale_max`),
+  `action`, `action_owner_id`, `due_date`, `promoted_item_id`, `status` (`open`,
+  `mitigating`, `resolved`, `accepted`), `deleted`. RPN, normalized percentage, and
+  criticality band are computed, never stored.
+- `comments`: thread `id`, `anchor_item_id`, `created_by`, `created_at`, `resolved`,
+  and a `messages` array of `{id, author_id, created_at, body}`.
+- `baselines`: `id`, `name`, `captured_at`, `created_by`, and `entries` mapping item
+  IDs to planned start, finish, duration, effort, and cost.
+- `extensions` (top level, optional): a map from a namespaced module/plugin ID to
+  `{ "schema_version": int, "records": { "<uuid>": { ... } } }`. Values are
+  JSON-compatible scalars, arrays, and objects. DYP preserves unknown namespaces and
+  never interprets them in scheduling or RACI. This is distinct from the per-entity
+  `extensions` object, which exists only for forward-compatible unknown fields.
+
+## Scalar conventions
+
+| Value | Representation | Example |
+|---|---|---|
+| Identifiers | String, UUIDv7 | `0192f3a1-8b22-7d13-8f55-1b2c3d4e5f60` |
+| Dates | `YYYY-MM-DD` | `2026-12-01` |
+| Timestamps | RFC 3339, UTC, `Z` suffix | `2026-11-22T10:00:00Z` |
+| Durations | Integer working days | `4` |
+| Effort | Integer minutes | `960` |
+| Money | Integer minor units | `125000` for 1250.00 |
+| Percentages | Integer 0–100 | `25` |
+| Scores | Integer within the project FMEA scale (default 1–10) | `8` |
+| Booleans | JSON `true` / `false` | `true` |
+| Missing value | `null` or key absent | `"constraint_date": null` |
+
+Dates are calendar dates without time zones. A duration is a count of working days in
+the project calendar, not elapsed days. Money is stored in minor units to avoid
+floating-point drift; the currency is recorded in project settings when costs are
+used.
+
+An entity's `extensions` is a free-form object for importer metadata and future
+fields. DYP preserves unknown keys on round-trip but never interprets them. The
+top-level `extensions` collection is the separate, namespaced store for module/plugin
+records. Unknown top-level keys outside those two locations are rejected so typos do
+not pass silently.
+
+## CSV exports
+
+CSV is export-only in 1.0. Files are UTF-8 without a BOM, comma-separated, with a
+header row, RFC 4180 quoting, and `\n` line endings. Dates use ISO format and numbers
+use a dot decimal separator, so locale does not change the data.
+
+**WBS** (`wbs.csv`):
+
+```text
+wbs_code,name,kind,parent_wbs,duration_days,start,finish,percent_complete,effort_hours
+1,Website migration,project,,0,2026-12-01,2027-02-26,0,0
+1.1,Content inventory,work_package,1,4,2026-12-01,2026-12-04,25,16
+```
+
+`duration_days`, `start`, `finish`, and `effort_hours` are derived report columns.
+The stored values are `duration_working_days`, the scheduler dates, and
+`effort_minutes`; CSV names stay short for spreadsheet users.
+
+**RACI** (`raci.csv`):
+
+```text
+wbs_code,item,member,role,provenance
+1.1,Content inventory,Alice Martin,A,derived:manager
+1.1,Content inventory,Bob Lee,R,explicit
+```
+
+**FMEA** (`fmea.csv`):
+
+```text
+wbs_code,item,failure_mode,effect,cause,severity,occurrence,detection,rpn,rpn_percent,criticality,action,promoted_wbs
+1.1,Content inventory,Inventory misses legacy pages,Broken links,No crawl,8,4,3,96,10,Low,Run a crawler,
+```
+
+CSV columns include derived values from the export moment. Re-importing a CSV is not
+supported because it cannot round-trip hierarchy, provenance, or CRDT metadata.
+
+## View and table exports
+
+Every view also has a rendered export: PNG, JPEG, WEBP, and PDF for diagrams and
+tables, plus XLSX for tables. These are report files, not project interchange, and DYP
+does not import them back.
+
+| Surface | Image/PDF content | XLSX content |
+|---|---|---|
+| Graph, timeline, tree chart | Full diagram extent, not the visible viewport | — |
+| Table, tree table | Full table or current filtered/visible view | One worksheet with typed cells, frozen header, autofilter, and optional FMEA heatmap fills |
+
+- Images use Qt offscreen rendering at a configurable DPI. JPEG/WEBP flatten
+  transparency; PNG preserves it.
+- PDF is vector, with fit-to-page or tiled output and repeated headers for paginated
+  tables.
+- XLSX is produced with `openpyxl`; values are written, not formulas, and strings that
+  could be interpreted as spreadsheet formulas are neutralized.
+- Current-view table exports respect filters, sorting, and hidden columns; full-table
+  exports include every row and column.
+- The full dialog, limits, file naming, and permissions are documented in
+  [Exporting views](./exporting).
+
+## Determinism
+
+Export is deterministic in **logical content** for identical documents:
+
+- JSON keys are emitted in a fixed order; arrays are sorted by ID unless the entity has
+  a defined position.
+- Attachments are inserted in digest order; `content_id` is computed over the document
+  digest and the sorted attachment descriptors.
+- Row insertion order and SQLite pragmas are fixed by the writer.
+
+The SQLite file itself is **not** a byte-for-byte reproducibility checksum: page
+layout, freelist state, and header counters can differ between SQLite library versions
+and still describe the same project. Use `content_id` or the table contents for
+comparison, not the hash of the `.dyp` file. If a deployment needs a file hash, record
+it as a transport checksum, not as proof that two exports are identical.
+
+## Compatibility
+
+| Change | Rule |
+|---|---|
+| Add an optional document field | Minor document version; older readers ignore it. |
+| Add an entity type | Minor version behind a per-entity `extensions` field or a new root collection; older readers refuse if required. |
+| Rename or remove a field | Major version. |
+| Change a scalar representation | Major version. |
+| Add an optional table or column | Minor container version; older readers ignore unknown tables and columns. |
+| Change an existing table or column | Major container version. |
+| Change the `content_id` algorithm | Major container version. |
+
+A reader refuses a newer **major** version with a message naming the minimum supported
+application version. A newer minor version is accepted when all required fields are
+present.
+
+Document schema changes follow `schema_version` independently of the container
+`version`; adding an optional entity field is a document minor change, not a container
+change.
+
+## Limits and safety
+
+- Project file: at most 2 GiB, 10,000 attachments, 100 MiB per attachment, and 1.5 GiB total attachments by
+  default; configurable. There is no compression, so no compression-ratio limit.
+- JSON: at most 100 MiB and 32 levels of nesting; duplicate keys are rejected.
+- Attachments have no paths: the digest, filename, and content type are metadata only.
+- The importer runs `PRAGMA integrity_check` and verifies every attachment BLOB hash
+  and size; a mismatch aborts the import.
+- The importer rejects a file whose `application_id`, `user_version`, `format`, or row
+  counts do not match; it never extracts or writes beside the source.
+- Imports run in a transaction: a failed import leaves the existing project unchanged.
+
+## Related documents
+
+- [Domain model](../specification/domain-model) for field semantics and invariants
+- [Interoperability](../specification/interoperability) for MSPDI details
+- [Storage](../specification/storage) for backups and the data directory

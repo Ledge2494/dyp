@@ -1,0 +1,168 @@
+---
+title: Vision and scope
+sidebar_position: 1
+description: Product goals, non-goals, personas, principles, constraints, and open decisions.
+---
+
+# Vision and scope
+
+## Vision
+
+> A team can model a project once — scope, organisation, schedule, estimates,
+> responsibilities, and risks — and every stakeholder sees a consistent, live view
+> of it, on their own machine, online or offline.
+
+DYP is not a portfolio-management suite, an accounting system, or a web application.
+It is a focused desktop workbench for a project team, with a server that a team can
+run itself.
+
+## The problem
+
+| Pain | Consequence | DYP response |
+|---|---|---|
+| Methodologies live in separate files | RACI, FMEA, and estimates drift from the schedule | One project graph; views are projections; links are derived and recomputed |
+| Tools optimise for one method | Teams maintain spreadsheets beside the plan | WBS, OBS, Gantt, PERT, RACI, and FMEA share identifiers and relations |
+| Collaboration means file copies | Conflicts, lost edits, unclear ownership | CRDT document, real-time sync, offline editing, presence |
+| Desktop tools assume a single user | No shared source of truth | Client-server architecture with per-project rooms and roles |
+| Server tooling assumes a browser | Hard to operate on a headless host | CLI/TUI server that works over SSH and tmux |
+
+## Personas
+
+| Persona | Goals | Frustrations DYP removes |
+|---|---|---|
+| **Project manager** | Build a credible plan quickly; keep responsibilities and risks aligned with scope | Re-keying the same data into four tools; stale RACI tables |
+| **Team member** | Know what to do, when, and with whom; report progress without a meeting | Hunting through attachments; editing conflicts |
+| **PMO / methodology lead** | Apply a consistent method; audit accountability and risk scoring | No enforcement of "one accountable owner" or FMEA scale |
+| **Administrator** | Run a small server, manage users, back up projects, stay reachable over SSH | GUI-only administration; opaque data locations |
+
+## Goals and success measures
+
+| ID | Goal | Measure of success |
+|---|---|---|
+| G1 | Cover six methodologies credibly | A new user can create a WBS, OBS, schedule, PERT estimates, RACI matrix, and FMEA register for one project without leaving DYP |
+| G2 | Make cross-methodology links useful, not decorative | Editing a WBS owner or an OBS manager updates the RACI view in under 200 ms for a 1,000-item project |
+| G3 | Collaborate without ceremony | Ten clients edit one project concurrently; no acknowledged edit is lost; offline edits merge on reconnect |
+| G4 | Ship everywhere the team works | Signed/notarised artefacts run on Windows, macOS, and Linux from the same source tree |
+| G5 | Be operable by a small team | One administrator can install, back up, restore, and upgrade a server from the TUI or CLI over SSH |
+| G6 | Stay comprehensible | A new contributor can trace a requirement to code, test, and documentation |
+
+## Scope
+
+### In scope for 1.0
+
+- WBS tree with codes, Work Packages, milestones, and dictionary fields.
+- OBS tree with units, managers, and members.
+- Gantt scheduling with a configurable working week, weekends toggle, one-off and
+  recurring days off, seven disabled-by-default national holiday packs, four dependency
+  types, lag, constraints, critical path, baselines, and progress.
+- RACI-to-Gantt responsibility-overlap handling: `prevent` sequences tasks with the same
+  responsible member, `warn` keeps dates and marks the conflict, and both project and
+  future-project defaults are stored.
+- PERT three-point estimates, expected duration, standard deviation, duration float,
+  logical critical path, and probability for a requested duration. PERT has no calendar
+  and no dates; the Gantt consumes PERT durations when active and is the only view that
+  assigns dates. The PERT drawing is selectable per project: activity-on-node (default)
+  or activity-on-arrow (classic PERT, finish-to-start with zero lag).
+- RACI matrix derived from WBS + OBS, with explicit overrides and validation.
+- FMEA register with severity/occurrence/detection on a project-wide configurable
+  scale, RPN and normalized risk, configurable criticality heatmap bands, actions and
+  action promotion, and per-user action-column visibility.
+- Cross-view selection and recomputation.
+- Modular diagram platform: every built-in method is a registered module with shared
+  read/cross-read, editing, validation, and persistence, and Graphviz lays out graph
+  diagrams inside the Qt window. Optional client plugins can add a module or enhance an
+  existing one; they are a `Should` capability and are disabled by default.
+- Real-time collaboration, presence, comments, offline editing, roles.
+- Attachments, snapshots, and administrative backups through a `BlobStore`: filesystem
+  by default, FTP and S3 backends delivered before 1.0. Project export builds a local
+  single-file `.dyp` rather than a blob-store directory.
+- Desktop client, server TUI/headless mode, single combined executable, and split
+  client/server executables.
+- Single-file `.dyp` project export/import (manifest, document, and attachments in one
+  SQLite file), plus MS Project XML (MSPDI) import/export and JSON/CSV exports.
+- Export every registered diagram and table as PNG, JPEG, WEBP, or PDF, and every table
+  as an Excel `.xlsx` workbook. Exports render from a frozen snapshot in the client and
+  never require the server to render a view.
+- Users, projects, memberships, audit log, backup/restore.
+
+### Explicitly later (post-1.0)
+
+- Direct `.mpp` import through an optional Java/MPXJ bridge.
+- Direct ProjectLibre `.pod` reading (import via MSPDI first).
+- Full allocation-based resource leveling (cost trade-offs, resource calendars,
+  multi-project) and cost-loaded schedules. The limited same-responsible-person
+  policy is in 1.0.
+- Monte Carlo schedule simulation (PERT path probability ships first).
+- Single sign-on / OIDC.
+- Multiple calendars per project and per task.
+- Full UI translation beyond English (localized method vocabulary and the PERT AOA
+  notation ship in 1.0).
+- Plugin marketplace, automatic plugin installation, plugin sandboxing, and server-side
+  plugin execution. Plugins are trusted, client-only, allowlisted code in 1.0.
+- Auto-update.
+
+### Out of scope
+
+- Portfolio, programme, and demand management.
+- Financial accounting, invoicing, payroll, time sheets.
+- A browser client or mobile application.
+- Document management beyond project attachments.
+- Real-time chat; comments are asynchronous threads anchored to elements.
+- Regulated records management or formal validation packages.
+
+## Product principles
+
+1. **Derived, not duplicated.** If a value can be computed from the graph, it is not
+   stored. Explicit user overrides are stored and marked as overrides.
+2. **Local-first.** The client owns a complete replica and remains usable offline.
+   The server cannot be a single point of failure for editing.
+3. **One core.** Domain rules live in a pure-Python package imported by both front
+   ends. Divergent implementations of scheduling or RACI rules are defects.
+4. **Never silently destroy.** Deletes are recoverable; merge anomalies are surfaced;
+   validation is advisory for offline edits and blocking only at explicit import.
+5. **Show provenance.** Derived values display their source; overrides display their
+   author and timestamp.
+6. **Keyboard-first.** The desktop client must be operable without a mouse; the TUI
+   must work in a 80×24 terminal over SSH.
+7. **Boring technology, pinned versions.** Prefer the standard library and widely
+   deployed packages; lock dependencies and test upgrade paths.
+
+## Assumptions and constraints
+
+| ID | Assumption or constraint | Consequence |
+|---|---|---|
+| A1 | A team runs one DYP server for 2–25 people and up to 100 projects | Server sizing and backup design target a small team, not an enterprise |
+| A2 | Typical projects have 100–10,000 work items | Schedule computation targets 10,000 items in under one second |
+| A3 | Clients are desktop machines with Python-bundled GUI support | No browser compatibility work |
+| A4 | The server is reachable over LAN or VPN; internet exposure is through a TLS reverse proxy | DYP does not terminate TLS itself in 1.0 |
+| A5 | Python 3.11–3.13 for development and packaging | PySide6 wheel availability drives this range; revisit when 3.14 wheels are published |
+| A6 | PyInstaller cannot cross-compile | CI runs a build job on each target operating system |
+| A7 | SQLite is the only database | One writer at a time; WAL mode; per-project document databases isolate contention |
+| A8 | pycrdt and pycrdt-websocket define the wire protocol | The server and client pin compatible versions and test upgrades |
+| A9 | Project files can be large, but not media-heavy | Attachments are content-addressed blobs with size limits; no streaming editor |
+| A10 | Graphviz can be bundled with the client on every supported platform | Official client builds ship a minimal `dot` runtime; a system Graphviz is a fallback, and the layered renderer remains available if neither works |
+
+## Open product decisions
+
+These do not block the architecture. Defaults below are used by the specification
+until the product owner decides otherwise.
+
+| ID | Decision | Default in this spec | Needed by |
+|---|---|---|---|
+| D1 | Licence | Apache-2.0 (permissive, explicit patent grant) | First public release |
+| D2 | Canonical repository and docs URL | `github.com/guillaume/dyp`, `https://guillaume.github.io/dyp` (inferred from the workspace; change in the Docusaurus config if wrong) | Docs deployment |
+| D3 | Authentication for 1.0 | Local accounts with Argon2id and bearer tokens; OIDC later | M2 |
+| D4 | Deployment model | Self-hosted team server behind a TLS reverse proxy | M2 |
+| D5 | Localisation | English UI in 1.0; localized method vocabulary is documented and the PERT drawing can use AOA notation; full string translation is deferred | M5 |
+| D6 | `.mpp` support | Not in 1.0; optional MPXJ bridge later | Post-1.0 |
+| D7 | Resource leveling | 1.0 ships only the limited same-responsible-person overlap policy (`prevent`/`warn`); allocation-based leveling is post-1.0 | Post-1.0 |
+| D8 | Comments permissions | Commenting requires the editor role in 1.0; a commenter role is deferred until field-level write filtering exists | M2 |
+| D9 | Plugin trust model | Client-only, disabled by default, explicit allowlist, no sandbox and no marketplace in 1.0; the server never executes plugin code | M3 |
+| D10 | Graphviz distribution | Bundle an EPL-1.0 `dot` runtime in client/full artefacts; allow a configured system executable; fall back to the layered renderer when unavailable | M1 |
+
+## What "done" means at the product level
+
+DYP 1.0 is done when a team can install the server on one machine, create a project,
+build the six methodology views, collaborate in real time and offline, export the
+plan, back up and restore the server — and when the acceptance criteria in
+[Requirements](./requirements) pass on all three supported operating systems.

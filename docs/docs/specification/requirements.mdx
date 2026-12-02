@@ -1,0 +1,290 @@
+---
+title: Requirements
+sidebar_position: 2
+description: Traceable business, functional, technical, and non-functional requirements with acceptance criteria.
+---
+
+# Requirements
+
+This page turns the initial brief into a contract. Every requirement has an ID, a
+priority, and — where behaviour is observable — an acceptance criterion. The build
+is not complete until the acceptance criteria pass on the supported platforms.
+
+## Conventions
+
+- **Priority**: `Must` for 1.0, `Should` for 1.0 if schedule permits, `Could` for
+  post-1.0.
+- **Test level**: `U` unit, `I` integration, `UI` Qt/pytest-qt, `M` manual,
+  `P` packaging smoke test.
+- **Acceptance criteria** use Given/When/Then and are referenced from tests by ID.
+- A requirement is satisfied only if its acceptance criterion passes **and** the
+  behaviour is documented.
+
+## Business requirements
+
+| ID | Requirement | Priority | Functional coverage |
+|---|---|---|---|
+| BR-01 | Support Work Breakdown Structures (WBS) | Must | FR-WBS-01 … 05 |
+| BR-02 | Support Organisational Breakdown Structures (OBS) | Must | FR-OBS-01 … 03 |
+| BR-03 | Support Gantt charts and scheduling, including configurable days off and holiday packs | Must | FR-GANTT-01 … 08, FR-CAL-01 … 06 |
+| BR-04 | Support PERT estimation and keep it consistent with the Gantt schedule; support both activity-on-node and activity-on-arrow PERT notation | Must | FR-PERT-01 … 06 |
+| BR-05 | Support RACI matrices | Must | FR-RACI-01 … 04 |
+| BR-06 | Support FMEA registers with a configurable common scoring scale, criticality heatmap, and optional action columns | Must | FR-FMEA-01 … 07 |
+| BR-07 | Build relations between methodologies; for example derive RACI from WBS and OBS, and use RACI responsibility to detect Gantt overlaps | Must | FR-LINK-01 … 06 |
+| BR-08 | Support collaborative editing | Must | FR-COL-01 … 06 |
+| BR-09 | Optionally import MS Project / ProjectLibre files | Should | FR-IO-01 … 04 |
+| BR-10 | Provide a modular diagram platform: register diagrams that read the shared project, cross-read other methods, edit and persist through one document, lay out graphs with Graphviz inside the Qt window, and optionally extend methods through plugins | Must | FR-DIAGRAM-01 … 08 |
+| BR-11 | Export every diagram and table as an image or PDF, and every table as an Excel workbook | Must | FR-EXPORT-01 … 07 |
+
+## Functional requirements
+
+### WBS
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-WBS-01 | Create, rename, delete, and reorder a WBS tree containing summaries, work packages, and milestones | Must | AC-WBS-01 |
+| FR-WBS-02 | Derive and display WBS codes from tree position; expose dictionary fields (description, deliverable, acceptance notes) | Must | AC-WBS-02 |
+| FR-WBS-03 | Roll up effort, cost, dates, and percent complete from leaves according to a configurable weighting | Must | AC-WBS-02 |
+| FR-WBS-04 | Support drag-and-drop reparenting with cycle prevention and post-merge integrity checks | Must | AC-WBS-01 |
+| FR-WBS-05 | Export the WBS as part of JSON, CSV, and MSPDI outputs | Should | AC-IO-01 |
+
+### OBS
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-OBS-01 | Maintain an OBS tree of organisational units with a manager and member list per unit | Must | AC-OBS-01 |
+| FR-OBS-02 | Assign an OBS unit to any work package, with optional inheritance from ancestors | Must | AC-OBS-01 |
+| FR-OBS-03 | Report coverage gaps: work packages without an owner, units without a manager, inactive members | Must | AC-OBS-01 |
+
+### Gantt
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-GANTT-01 | Compute a schedule from dependencies, working calendars, constraints, and durations | Must | AC-GANTT-01 |
+| FR-GANTT-02 | Edit duration, dependencies (FS/SS/FF/SF with lag), and constraints in the Gantt view | Must | AC-GANTT-01 |
+| FR-GANTT-03 | Display the critical path, total float, and near-critical tasks | Must | AC-GANTT-01 |
+| FR-GANTT-04 | Store a baseline and show planned versus actual progress | Should | AC-GANTT-02 |
+| FR-GANTT-05 | Zoom, scroll, and show a today line; chart export is provided by the shared export service (`FR-EXPORT-01`) | Must | AC-EXPORT-01 |
+| FR-GANTT-06 | Detect responsibility overlaps: two scheduled work packages with the same member in role R and at least one shared working day; when the project policy is `ask`, prompt before applying a choice | Must | AC-GANTT-03, AC-GANTT-04 |
+| FR-GANTT-07 | Apply the chosen overlap behaviour: `prevent` sequences shared-responsibility tasks without storing new dependencies and reports conflicts a hard constraint prevents resolving; `warn` keeps dates and shows a discrete, non-colour-only indicator | Must | AC-GANTT-03, AC-GANTT-04 |
+| FR-GANTT-08 | Persist the overlap policy as a shared project setting, offer independent "default for this project" and "default for future projects" choices, and allow resetting the project to `ask` | Must | AC-GANTT-05 |
+
+### Calendar
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-CAL-01 | Define the project's working week and weekend days; weekends are non-working by default, can be made working, and the calendar must always retain at least one working weekday | Must | AC-CAL-01 |
+| FR-CAL-02 | Add and remove days off. A day off can be a single date or a recurring rule: an annual month/day, an offset from Easter Sunday, the nth weekday of a month, or the last weekday of a month. Every day off has a required label and can be individually enabled or disabled | Must | AC-CAL-02 |
+| FR-CAL-03 | Offer disabled-by-default holiday packs for France, the United Kingdom, the United States, Germany, Spain, Italy, and Switzerland. Enabling a pack adds its national/federal holidays; every included day off remains individually enable/disable-able, and per-holiday choices are preserved while the pack is disabled | Must | AC-CAL-02, AC-CAL-03 |
+| FR-CAL-04 | Apply the effective days off to all Gantt scheduling, duration-to-date conversion, float, constraints, and overlap detection; shade non-working days in the Gantt and show the label/rule on hover | Must | AC-CAL-01, AC-CAL-02 |
+| FR-CAL-05 | Treat the calendar and its days off as shared project data: an editor's change reschedules dates for every collaborator and is persisted in the project document and `.dyp` file | Must | AC-CAL-03 |
+| FR-CAL-06 | Never let the calendar affect PERT: PERT reads durations and dependencies only and produces duration float and the logical critical path without dates | Must | AC-PERT-01 |
+
+### PERT
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-PERT-01 | Capture optimistic, most likely, and pessimistic estimates per activity and compute expected duration and standard deviation | Must | AC-PERT-01 |
+| FR-PERT-02 | Render an activity-on-node PERT network from the same dependency graph as the Gantt | Must | AC-PERT-01 |
+| FR-PERT-03 | Report probability of completing within a requested duration in working days, including the duration critical path; PERT has no calendar dates and never asks for a target date | Must | AC-PERT-01 |
+| FR-PERT-04 | Apply PERT expected durations to the Gantt schedule on explicit user action or per-project policy | Must | AC-PERT-01 |
+| FR-PERT-05 | PERT reads only durations and dependencies: no calendar, no planned dates, no constraints. The PERT result is the estimate set plus the duration critical path; the Gantt consumes PERT durations when active and is the only view that assigns calendar dates | Must | AC-LINK-02 |
+| FR-PERT-06 | Offer activity-on-node (AON) and activity-on-arrow (AOA) PERT notation per project; AOA is a read-only projection of the same graph, is shown only for finish-to-start dependencies with zero lag, and switching notation never changes durations, duration float, or the PERT critical path (PERT shows no dates) | Must | AC-PERT-02 |
+
+### RACI
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-RACI-01 | Derive a RACI matrix from WBS work packages and OBS units: unit manager accountable by default, explicit assignments responsible | Must | AC-RACI-01 |
+| FR-RACI-02 | Allow explicit R/A/C/I overrides stored as assignments with provenance | Must | AC-RACI-01 |
+| FR-RACI-03 | Validate every row (exactly one accountable, at least one responsible) and column load; report violations without blocking offline edits | Must | AC-RACI-01 |
+| FR-RACI-04 | Export the matrix as CSV and include it in the project file | Should | AC-IO-01 |
+
+### FMEA
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-FMEA-01 | Maintain failure modes per work item with severity, occurrence, and detection scores on a user-defined project scale shared by all three factors; compute RPN and normalized percentage | Must | AC-FMEA-01 |
+| FR-FMEA-02 | Sort, filter, and visualise risk (RPN, normalized percentage, and criticality band) across the project | Must | AC-FMEA-01, AC-FMEA-03 |
+| FR-FMEA-03 | Track recommended actions with owner, due date, and status; promote an action to a work package with a link back | Should | AC-FMEA-01 |
+| FR-FMEA-04 | Export the FMEA register as CSV and include it in the project file, including normalized percentage and band | Should | AC-IO-01 |
+| FR-FMEA-05 | Let an editor define one integer O/S/D scale (`fmea_scale_min` … `fmea_scale_max`, default 1–10) for the project; validate all existing scores and block a scale change that would leave any score out of range, listing the offenders | Must | AC-FMEA-02 |
+| FR-FMEA-06 | Let an editor change, add, and remove ordered criticality bands (`min_percent`, colour, required label) with a live heatmap preview; defaults are green below 20%, yellow 20–39%, orange 40–59%, and red at 60% and above; at least one band with a label always exists, bands are shared project settings, and RPN cells, legend, and tooltips use them | Must | AC-FMEA-03 |
+| FR-FMEA-07 | Let each user hide or show the corrective/preventive action section and its Action, Owner, Due, Status, and Promoted item columns; hiding is a local view preference and never deletes data. View and table exports omit columns hidden in the exported view; project files and CSV exports still contain the stored actions | Should | AC-FMEA-04 |
+
+### Diagram platform
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-DIAGRAM-01 | Register every diagram as a module with a stable ID, title, order, surface, and capabilities; build tabs and navigation from the registry, not a static view list | Must | AC-DIAGRAM-01 |
+| FR-DIAGRAM-02 | Give each module a frozen project snapshot and a cross-diagram query API; modules must not import each other or read the CRDT document directly | Must | AC-DIAGRAM-01 |
+| FR-DIAGRAM-03 | Express module edits as validated commands and one edit plan; apply them through the shared transaction, undo, audit, and save path | Must | AC-DIAGRAM-01 |
+| FR-DIAGRAM-04 | Provide reusable graph, table, and timeline hosts, plus shared selection and inspector; a new module must not need shell changes | Must | AC-DIAGRAM-01 |
+| FR-DIAGRAM-05 | Lay out graph diagrams with Graphviz geometry and render nodes, labels, arrowheads, selection, pan, and zoom inside the Qt window; do not open an external window or embed a browser | Must | AC-DIAGRAM-02 |
+| FR-DIAGRAM-06 | Produce deterministic layouts, cache by graph revision/hash, run layout off the UI thread with a timeout, and fall back to a deterministic layered layout when Graphviz is unavailable or malformed | Must | AC-DIAGRAM-02 |
+| FR-DIAGRAM-07 | Optionally load client-side plugins that register a new diagram module or enhance an existing one; require an API version, explicit allowlist, and failure isolation, and never execute plugins on the server | Should | AC-DIAGRAM-03 |
+| FR-DIAGRAM-08 | Store plugin-owned data in namespaced project extensions; preserve unknown namespaces through load, merge, save, `.dyp`, and JSON export without interpreting them in core scheduling or RACI | Should | AC-DIAGRAM-03 |
+
+### Cross-methodology links
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-LINK-01 | Recompute derived values deterministically whenever inputs change; derived values are not stored | Must | AC-LINK-01 |
+| FR-LINK-02 | Track provenance: mark derived cells and explicit overrides in the UI and exports | Must | AC-RACI-01 |
+| FR-LINK-03 | Surface integrity problems (tree cycles, orphaned items, duplicate relations, missing owners) in an integrity panel | Must | AC-LINK-01 |
+| FR-LINK-04 | Keep selection synchronised across views so a work package selected in the WBS is highlighted in Gantt, PERT, RACI, and FMEA | Should | AC-UI-01 |
+| FR-LINK-05 | Compute one precedence graph; PERT derives duration-only estimates, duration float, and the duration critical path from it, while the Gantt applies the calendar and constraints to active durations. Neither view keeps a duplicate graph or separate PERT dates | Must | AC-LINK-02 |
+| FR-LINK-06 | Derive the responsibility-overlap input from resolved RACI R holders only; A, C, and I do not create overlaps | Must | AC-GANTT-04 |
+
+### Collaboration
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-COL-01 | Synchronise the project document in real time between connected clients | Must | AC-COL-01 |
+| FR-COL-02 | Allow offline editing and merge changes on reconnect without data loss | Must | AC-COL-02 |
+| FR-COL-03 | Enforce project roles: owner, editor, viewer | Must | AC-COL-03 |
+| FR-COL-04 | Show presence: who is connected, where they are, and what they are editing | Must | AC-COL-01 |
+| FR-COL-05 | Support anchored comment threads with resolve/unresolve | Should | AC-COL-01 |
+| FR-COL-06 | Provide per-user undo/redo that never undoes another user's change | Must | AC-COL-01 |
+
+### Import and export
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-IO-01 | Import MS Project XML (MSPDI) with tasks, outline, dependencies, resources, assignments, and calendars; produce an import report | Should | AC-IO-01 |
+| FR-IO-02 | Import ProjectLibre projects via their MSPDI export | Should | AC-IO-01 |
+| FR-IO-03 | Export MSPDI, JSON snapshot, and CSV bundles | Should | AC-IO-01 |
+| FR-IO-04 | Create and open `.dyp` project files containing the manifest, document snapshot, and attachments in one SQLite database, with no directory, ZIP, or sidecar files | Must | AC-IO-02 |
+
+### View and table export
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-EXPORT-01 | Export the active diagram or table through one shared export service. Every **core** module must provide an exporter for each output its surface supports (PNG, JPEG, WEBP, PDF; XLSX for table/tree surfaces), using the shared default renderer where suitable. Plugins are exempt from this hard requirement and may implement any subset. No shell code is added per module | Must | AC-EXPORT-01, AC-EXPORT-03 |
+| FR-EXPORT-02 | Export table surfaces to Excel `.xlsx` with one or more worksheets (a data sheet and optional legend/continuation sheets), a header row, typed cells, frozen header, autofilter, sensible column widths, and the FMEA heatmap styling where applicable | Must | AC-EXPORT-02 |
+| FR-EXPORT-03 | Offer an export dialog with format, scope (current view or full table), image DPI, PDF page size/orientation, title/legend inclusion, and destination; remember the last used options per user | Must | AC-EXPORT-01, AC-EXPORT-02 |
+| FR-EXPORT-04 | Render exports offscreen from the current snapshot without opening another window, changing the document, or depending on the visible viewport; large exports run off the UI thread with progress and cancellation | Must | AC-EXPORT-01, AC-EXPORT-04 |
+| FR-EXPORT-05 | Core modules may not disable an output supported by their surface. Plugins may implement a subset, disable the rest with a reason, and provide a custom renderer through the same contract; generic graph, tree, timeline, and table exporters remain the default | Should | AC-EXPORT-03 |
+| FR-EXPORT-06 | Treat exports as untrusted-output boundaries: sanitize spreadsheet formulas, do not create hyperlinks from project text, and never include credentials or server-only data | Must | AC-EXPORT-04 |
+| FR-EXPORT-07 | Run every export on the client from a frozen snapshot. A client-side export is not uploaded, authorized by the server, or written to the server audit log; only a server CLI export is audited | Must | AC-EXPORT-01, AC-EXPORT-04 |
+
+### Administration and client experience
+
+| ID | Requirement | Priority | AC |
+|---|---|---|---|
+| FR-ADM-01 | Local user accounts, login, token refresh, logout, and administrator-managed users | Must | AC-ADM-01 |
+| FR-ADM-02 | Project lifecycle: create, archive, restore, delete, backup, restore from backup | Must | AC-ADM-01 |
+| FR-ADM-03 | Server TUI and CLI for administration over SSH, plus a headless mode | Must | AC-ADM-01 |
+| FR-ADM-04 | Append-only audit log for authentication, membership, server-CLI import/export, backup, and destructive actions. Client-side local exports are not sent to the server and are not audited | Should | AC-ADM-01 |
+| FR-ADM-05 | Configurable blob storage backend (filesystem, FTP, S3) | Should | AC-ADM-01 |
+| FR-UI-01 | Desktop client with WBS, OBS, Gantt, PERT, RACI, and FMEA views, a property inspector, and a collaboration panel | Must | AC-UI-01 |
+| FR-UI-02 | Keyboard access to all primary actions, with a documented shortcut map | Must | AC-UI-01 |
+| FR-UI-03 | Clear connection state (online, syncing, offline) and non-blocking conflict/integrity warnings | Must | AC-COL-02 |
+| FR-UI-04 | Open one project per window; open multiple projects in separate windows | Should | AC-UI-01 |
+
+## Technical requirements
+
+| ID | Requirement | How the design satisfies it |
+|---|---|---|
+| TR-01 | Written in Python | Single Python codebase; `requires-python = ">=3.11,<3.14"` |
+| TR-02 | Client-server architecture | PySide6 desktop client, FastAPI server, shared `dyp-core` package ([Architecture](./architecture)) |
+| TR-03 | Distributable as one single-file executable containing client and server, and as separate single-file client and server executables | Onefile PyInstaller profiles: `dyp` (full), `dyp-client`, `dyp-server`; onedir is a development-only option ([Packaging](./packaging)) |
+| TR-04 | GUI client using PySide6 (Qt) | Qt Widgets with qasync; custom Gantt/PERT graphics views ([Desktop client](./client)) |
+| TR-05 | CLI server using Urwid, SSH- and tmux-compatible | Urwid dashboard plus headless mode; 80×24 minimum, 256-colour palette ([Server and TUI](./server)) |
+| TR-06 | Runs on Windows, macOS, Linux | Pure-Python core; per-OS CI builds and smoke tests ([Packaging](./packaging)) |
+| TR-07 | FastAPI and WebSocket for network communication | REST under `/api/v1`; Y-protocol WebSocket per project room ([API](./api)) |
+| TR-08 | pycrdt for collaborative documents | `pycrdt` document with flat keyed maps; `pycrdt-websocket` room server ([Collaboration](./collaboration)) |
+| TR-09 | SQLite if a database is needed | Metadata database plus per-project ystore databases ([Storage](./storage)) |
+| TR-10 | File storage interoperable with filesystem (default), FTP, and S3 | `BlobStore` interface with three backends ([Storage](./storage)) |
+| TR-11 | PyInstaller for packaging | Spec files per profile; no cross-compilation; per-OS CI |
+| TR-12 | Graphviz for diagram layout | Client bundles or resolves `dot`, uses `dot -Tjson`, and renders geometry with Qt graphics items ([Diagram platform](./diagram-platform)) |
+| TR-13 | Modular diagram architecture | `DiagramModule` registry, shared snapshot/query, command/edit-plan path, Graphviz and fallback layout engines ([Diagram platform](./diagram-platform)) |
+| TR-14 | Optional plugin system | Client-only, disabled by default, manifest + allowlist + API version; extension data is opaque to the server ([Diagram platform](./diagram-platform)) |
+| TR-15 | Image, PDF, and Excel export | Qt offscreen rendering to `QImage`/`QPdfWriter`; `openpyxl` for `.xlsx`; client-only, no server rendering ([Exporting views](../reference/exporting)) |
+
+## Non-functional requirements
+
+| ID | Requirement |
+|---|---|
+| NFR-01 | A 10,000-item project opens in under 2 s on a mid-range laptop; derived views render incrementally |
+| NFR-02 | Full schedule recomputation for 10,000 items completes in under 1 s; RACI derivation in under 200 ms |
+| NFR-03 | On a LAN, a local edit reaches another connected client with p95 latency under 200 ms |
+| NFR-04 | One server supports 50 concurrent clients and 100 projects; one project supports at most 50 connected clients, of which at most 15 are editors |
+| NFR-05 | No acknowledged edit is lost on process crash: local and server stores are crash-safe (SQLite WAL, fsync policy) |
+| NFR-06 | A client can start, open a cached project, and edit with no network; reconnection merges automatically |
+| NFR-07 | Passwords are hashed with Argon2id; tokens expire and can be revoked; login is rate-limited |
+| NFR-08 | Network transport is HTTPS/WSS in production; plain HTTP is allowed only on loopback or explicitly opted-in LAN mode |
+| NFR-09 | Supported platforms: Windows 10/11 x64, macOS 12+ (arm64/x64), Linux x64 (glibc 2.35+ baseline) |
+| NFR-10 | Primary actions reachable by keyboard; colour is never the only signal; contrast meets WCAG AA for text |
+| NFR-11 | Server exposes health/readiness endpoints and structured logs; graceful shutdown flushes stores |
+| NFR-12 | Core domain has no Qt or FastAPI imports; type hints on public APIs; lint and type checks in CI |
+| NFR-13 | Project data remains owned by the team: export always available; no telemetry by default |
+| NFR-14 | Untrusted imports cannot read local files, open network connections, or exhaust memory (XXE, entity expansion, malformed SQLite project files, oversized blobs) |
+| NFR-15 | Responsibility-overlap detection and the `prevent` sequencing pass complete within 1 s for 10,000 work packages on the reference machine, and produce identical results across runs |
+| NFR-16 | A 2,000-node / 4,000-edge diagram lays out in under 2 s on the reference machine; the UI thread never blocks on Graphviz, and a timed-out layout is cancelled without losing an edit |
+| NFR-17 | A failed plugin load, plugin callback, or missing plugin namespace cannot prevent the client from opening a project, other diagrams from rendering, or extension data from being saved |
+| NFR-18 | Exporting a 10,000-row table to XLSX completes in under 5 s, and a 2,000-node diagram to PNG completes in under 3 s on the reference machine; peak export memory stays under 500 MiB and the UI remains responsive |
+
+## Acceptance criteria
+
+| ID | Given / When / Then | Level |
+|---|---|---|
+| AC-WBS-01 | Given two connected clients on one project, when client A reparents a work package, then client B shows the new tree within 1 s and no cycle exists | I, UI |
+| AC-WBS-02 | Given a summary with three work packages, when leaf effort and cost change, then summary rollups update using the configured weighting and WBS codes remain stable | U, UI |
+| AC-OBS-01 | Given a work package owned by an OBS unit with a manager, when the RACI view is opened, then the manager is the derived accountable and coverage warnings are listed | U, UI |
+| AC-GANTT-01 | Given a chain A→B with FS links and a calendar with a holiday, when the schedule runs, then B starts on the next working day after A, float is correct, and A and B are critical | U, I |
+| AC-GANTT-02 | Given a stored baseline, when progress is recorded, then planned versus actual bars and variance are shown without modifying the baseline | U, UI |
+| AC-GANTT-03 | Given two work packages with the same R member and overlapping dates, when `prevent` runs, then the later task starts on the next working day after the earlier one finishes, no dependency row is created, float and the critical path are recomputed, and the moved bar carries a responsibility-sequence badge; if a hard constraint blocks the shift, the constraint wins and the pair appears in `unresolved_overlaps` | U, I |
+| AC-GANTT-04 | Given the same pair, when `warn` runs, then both dates are unchanged, both bars and rows show a labelled overlap indicator, the tooltip names the member and shared days, and the integrity panel lists the conflict; an `A`, `C`, or `I` assignment alone creates no conflict | U, UI |
+| AC-GANTT-05 | Given the overlap dialog, when the user chooses `prevent` and checks both defaults, then the project setting is stored and shared, a project created later by that user starts with `prevent`, the project setting wins over the user default, and resetting the project to `ask` makes the prompt return | U, I, UI |
+| AC-CAL-01 | Given the default calendar, when the user makes weekends working and adds a one-off day off, then a Friday-to-Monday task includes Saturday and Sunday as working days, the added day off is skipped, the Gantt shades only the day off, and dates recompute for all clients | U, I, UI |
+| AC-CAL-02 | Given a recurring Good Friday rule and a disabled France pack, when the user enables France and toggles one pack holiday off, then Good Friday recurs every year, the other French holidays appear without changing the individually disabled one, the disabled choice survives a pack disable/re-enable, and each holiday label is visible in the calendar | U, UI |
+| AC-CAL-03 | Given an invalid calendar (no working weekday, duplicate rule, or empty label), then saving is refused with the offender listed; given a valid calendar change, then it is stored in the project document, included in `.dyp`, and the Gantt reschedules for every collaborator while PERT durations and critical path are unchanged | U, I |
+| AC-PERT-01 | Given O=2, M=4, P=12 days, then expected duration is 5.0 days and standard deviation is 1.667; PERT shows no calendar dates, and applying the estimate updates the Gantt duration | U |
+| AC-PERT-02 | Given a project whose dependencies are all finish-to-start with zero lag, when the user switches `pert_notation` between `aon` and `aoa`, then the drawing changes to activity nodes or event circles with dummy arrows as needed, every duration and duration float is unchanged, no calendar date is shown or written, and the AOA option is unavailable with an explanation when a non-FS dependency or nonzero lag exists | U, UI |
+| AC-RACI-01 | Given WBS owners and OBS managers plus one explicit override, when the RACI view renders, then derived and overridden cells are distinguishable and a row with two accountable entries is flagged | U, UI |
+| AC-FMEA-01 | Given the default 1–10 scale and S=8, O=4, D=3, then RPN is 96, normalized risk is 10% (green), sorting by RPN ranks the failure mode correctly, and promoting the action creates a linked work package | U, UI |
+| AC-FMEA-02 | Given a 1–5 scale and S=5, O=4, D=3, then RPN is 60 and normalized risk is 48% (orange by default); changing the scale to 1–4 is refused with the offending rows listed; existing scores are never silently clamped | U, I |
+| AC-FMEA-03 | Given the default bands, when the editor adds a band at 80% and changes the 40% band to 50%, then the preview and RPN cells recolour immediately, every band has a non-empty label, the bands remain ordered with a 0% first band, and removing a band merges its range into the next lower band without changing scores; the final remaining band cannot be removed | U, UI |
+| AC-FMEA-04 | Given a user who hides the action section, then the five action columns disappear for that user only, those columns are omitted from that user's view/table exports, the stored actions remain readable by another collaborator and in CSV/project exports, and the preference survives relaunch without changing the project | U, UI |
+| AC-LINK-01 | Given a project open in all views, when an OBS manager changes, then RACI accountability updates everywhere within 200 ms and the integrity panel is unchanged | I, UI |
+| AC-LINK-02 | Given work package A with a PERT estimate and a finish-to-start dependency to B, when `P` changes while `duration_source=pert`, then the PERT expected duration and duration critical path update first, and the Gantt bar/date for A and the start of B follow those durations through the calendar; PERT shows no dates and stores no schedule. With `duration_source=manual`, the Gantt keeps manual durations and the PERT view says the estimates are not applied | U, UI |
+| AC-COL-01 | Given two clients editing different fields of the same item, when both commit, then both changes survive convergence and presence shows both users | I, UI |
+| AC-COL-02 | Given a client that edits offline while another edits online, when the offline client reconnects, then both sets of changes are present and the UI reports the merge without blocking | I, UI |
+| AC-COL-03 | Given a viewer connected to a project, when the viewer attempts an edit through the WebSocket, then the server drops the update and the client shows a read-only error | I |
+| AC-IO-01 | Given a representative MSPDI fixture, when imported, then tasks, outline, dependencies, resources, and assignments map as specified and the report lists every unsupported element | I |
+| AC-IO-02 | Given a project with attachments, when exported to `.dyp` and imported on another machine, then the result is one SQLite file with no sibling files, the document and every attachment match their hashes, `content_id` is unchanged, and copying only that file is sufficient to move the project | U, I, M |
+| AC-EXPORT-01 | Given the Gantt, PERT, WBS/OBS chart, WBS/OBS tree, Link map, RACI, and FMEA views, when each is exported to PNG, JPEG, WEBP, and PDF, then each file opens in a standard viewer, contains the full diagram or table rather than only the visible viewport, carries the requested title/legend, and the document revision and selection are unchanged | U, UI, M |
+| AC-EXPORT-02 | Given a filtered, sorted FMEA table with hidden action columns and a 1–5 scale, when exported as XLSX in Current view, then the workbook has the visible rows/columns in display order, typed score/risk cells, heatmap fills, a frozen header, and an autofilter; exporting in Full table includes every row but still omits hidden action columns | U, I |
+| AC-EXPORT-03 | Given a plugin-registered graph module, when the export dialog opens, then it offers the same four image/PDF formats through the generic scene renderer; a module that declares no PDF renderer shows PDF disabled with a reason, and a custom renderer registered through the contract is selectable | U, UI |
+| AC-EXPORT-04 | Given a table cell containing `=HYPERLINK("http://example.invalid")`, when exported to XLSX, then the cell is written as literal text and not evaluated as a formula; the export does not mutate the project or include auth tokens, and a cancelled export leaves no partial destination file | U, I |
+| AC-ADM-01 | Given an administrator on an SSH session, when a project is backed up and the server data directory is restored, then the project opens with identical document state | I, M |
+| AC-PKG-01 | Given each release artefact, when run with `--version`, then it exits 0; `dyp server doctor` reports a healthy data directory; the client starts offscreen | P |
+| AC-UI-01 | Given a project, when the user navigates by keyboard and selects an item, then every methodology view highlights it and no mouse action is required | UI, M |
+| AC-DOC-01 | When the documentation site is built, then the build succeeds with broken links treated as errors and every diagram source is included | I |
+| AC-DIAGRAM-01 | Given a test module registered through the public contract, when the client starts, then its tab appears without editing `MainWindow`; it reads a WBS item and an OBS member, creates a record through a command, and the record survives reload and `.dyp` export | U, I, UI |
+| AC-DIAGRAM-02 | Given a graph module, when it renders, then Graphviz geometry is drawn inside its `QGraphicsView` with no external window or web view; the same graph and engine version produce the same geometry, and a missing/timed-out `dot` falls back to the layered layout with a banner while editing continues | U, UI, P |
+| AC-DIAGRAM-03 | Given plugins are disabled by default, when an allowlisted plugin registers an enhancer and a new module, then both are visible; a plugin with the wrong API version or missing manifest is skipped with a diagnostic, and its extension namespace remains visible and exportable after restart | I, UI, M |
+
+## Traceability
+
+| Business | Functional | Acceptance |
+|---|---|---|
+| BR-01 | FR-WBS-01 … 05 | AC-WBS-01, AC-WBS-02, AC-IO-01 |
+| BR-02 | FR-OBS-01 … 03 | AC-OBS-01 |
+| BR-03 | FR-GANTT-01 … 08, FR-CAL-01 … 06 | AC-GANTT-01 … 05, AC-CAL-01 … 03 |
+| BR-04 | FR-PERT-01 … 06 | AC-PERT-01, AC-PERT-02, AC-LINK-02 |
+| BR-05 | FR-RACI-01 … 04 | AC-RACI-01 |
+| BR-06 | FR-FMEA-01 … 07 | AC-FMEA-01, AC-FMEA-02, AC-FMEA-03, AC-FMEA-04 |
+| BR-07 | FR-LINK-01 … 06 | AC-LINK-01, AC-LINK-02, AC-RACI-01, AC-GANTT-03, AC-GANTT-04 |
+| BR-08 | FR-COL-01 … 06, FR-UI-03 | AC-COL-01, AC-COL-02, AC-COL-03 |
+| BR-09 | FR-IO-01 … 04 | AC-IO-01, AC-IO-02 |
+| BR-10 | FR-DIAGRAM-01 … 08 | AC-DIAGRAM-01, AC-DIAGRAM-02, AC-DIAGRAM-03 |
+| BR-11 | FR-EXPORT-01 … 07 | AC-EXPORT-01, AC-EXPORT-02, AC-EXPORT-03, AC-EXPORT-04 |
+| TR-01 … TR-15 | Design constraints | AC-PKG-01, AC-ADM-01, AC-DOC-01 |
+
+:::note Change control
+A change to a `Must` requirement requires an update to this page, the affected
+design page, and its acceptance criteria in the same change. Requirements are not
+silently dropped; they are moved to the "later" list with a reason.
+:::

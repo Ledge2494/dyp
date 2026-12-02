@@ -1,0 +1,491 @@
+---
+title: Desktop client
+sidebar_position: 10
+description: PySide6 application structure, views, data flow from CRDT to Qt models, editing, presence, and accessibility.
+---
+
+# Desktop client
+
+The client is a PySide6 application that works offline, keeps a local replica of every
+open project, and renders six methodology views over one shared snapshot. It never
+blocks the UI thread on network or schedule computation.
+
+## Application structure
+
+```plantuml
+@startuml
+skinparam componentStyle rectangle
+
+package "Desktop client process" {
+  [MainWindow] as MW
+  [DiagramHost\nregistered modules] as V
+  [DiagramRegistry] as REG
+  [LayoutEngine\nGraphviz + fallback] as LE
+  [ExportService\nimage / PDF / XLSX] as EX
+  [ProjectController] as PC
+  [DocumentSession] as DS
+  [SnapshotBuilder] as SB
+  [dyp-core\nschedule, derive, validate] as CORE
+  [Qt item models] as QM
+  [SyncService] as SS
+  [ApiClient] as API
+  [Local ystore] as CACHE
+  [PluginLoader] as PL
+}
+
+MW --> REG
+REG --> V
+PL --> REG
+V --> LE
+V --> EX : active view + scope
+V --> PC : user actions
+PC --> DS : commands
+DS <--> CACHE : load / append
+DS --> SB : document changed
+SB --> CORE : derive
+SB --> QM : immutable snapshot
+QM --> V
+DS <--> SS : document updates
+SS <--> API : REST + WSS
+MW --> API : login, project list
+@enduml
+```
+
+| Component | Responsibility |
+|---|---|
+| `MainWindow` | Shell, menus, docks, status bar, project tabs; builds tabs from the registry rather than a static view list |
+| `DiagramRegistry` | Registers built-in and plugin modules, orders tabs, rejects duplicate IDs |
+| `DiagramHost` | Toolbar, canvas, and inspector for one module; chooses a graph, table, or timeline host |
+| `LayoutEngine` | Deterministic DOT builder, Graphviz `dot -Tjson` adapter, cache, layered fallback |
+| `ExportService` | Offscreen Qt rendering to PNG/JPEG/WEBP/PDF and `openpyxl` workbook generation; one dialog for every module |
+| `PluginLoader` | Reads `plugin.toml`, checks API version and allowlist, imports client plugins, isolates failures |
+| `ProjectController` | Command dispatch, selection, undo, validation messages |
+| `DocumentSession` | Owns the `pycrdt.Doc`, local ystore, transactions, observers |
+| `SnapshotBuilder` | Debounces changes, builds immutable domain snapshots, runs derivations off-thread |
+| Qt models | `QAbstractItemModel` subclasses over one snapshot revision |
+| `SyncService` | Ticket, WebSocket, reconnect, presence, offline state |
+| `ApiClient` | REST calls with token refresh and typed errors |
+| Local ystore | Per-project offline history under the OS data directory |
+
+## Main window
+
+```text
++----------------------------------------------------------------------------------+
+| DYP   Apollo rollout            [ search items... ]    A  B  C   [ sync: live ]  |
++------------------+---------------------------------------------------------------+
+| Navigator        | [WBS] [OBS] [Gantt] [PERT] [RACI] [FMEA] [Link map] [Comments] |
+|                  |                                                               |
+| WBS              |  1  Discovery                          Jan 6  -  Jan 24        |
+| > 1 Discovery    |    1.1 Requirements                    Jan 6  -  Jan 10        |
+|   1.1 Require... |    1.2 Architecture          *         Jan 13 -  Jan 17        |
+|   1.2 Archit...  |  2  Build                              Jan 27 -  Mar 14        |
+|   1.3 Prototype  |                                                               |
+| OBS              |                                        +--------------------+   |
+| > Analysis       |                                        | Inspector          |   |
+| > Engineering    |                                        | Name  Architecture |   |
+|                  |                                        | Owner Engineering  |   |
+|                  |                                        | Effort 12 days     |   |
+|                  |                                        +--------------------+   |
++------------------+---------------------------------------------------------------+
+| 2 warnings  |  128 items  |  7 critical  |  Synced 12:04  |  Offline: 0 changes  |
++----------------------------------------------------------------------------------+
+```
+
+The navigator switches between the WBS tree and the OBS tree. Tabs share the current
+selection: selecting a work package highlights its Gantt bar, PERT node, RACI row, and
+FMEA rows. The inspector edits the selected entity. Docks can be hidden; the layout is
+persisted per user with `QSettings`.
+
+Tabs are generated from `DiagramRegistry`, ordered by `DiagramDescriptor.order`, then
+title, then ID. The six built-ins are registered through the same API as a plugin, so a
+new module appears without editing `MainWindow`. A plugin that fails to load is skipped
+with a diagnostic; its extension data remains in the project and is listed in the
+Extensions inspector.
+
+## Views
+
+| View | Surface | Widget | Editing |
+|---|---|---|---|
+| WBS | Tree + graph | `QTreeView` with a custom model; Graphviz **Chart** tab | Inline rename, add/delete, drag to reparent, kind conversion; chart is read-only |
+| OBS | Tree + graph | `QTreeView`; Graphviz **Chart** tab | Rename, manager selection, move units, membership; chart is read-only |
+| Gantt | Timeline | `QGraphicsView` + custom scene | Task dialog, dependency drag, baseline display; bar dragging deferred |
+| PERT | Graph | `QGraphicsView` + Graphviz geometry | Estimates dialog; AON/AOA redraw |
+| RACI | Table | `QTableView` + `QSortFilterProxyModel` | Role cycling, explicit assignment, filters |
+| FMEA | Table | `QTableView` + `QSortFilterProxyModel` | Inline scores and text, RPN/risk/heatmap recompute, configurable scale/bands, optional action columns, promote action |
+| Link map | Graph | `QGraphicsView` + Graphviz geometry | Read-only cross-method view |
+| Plugin module | Graph or table | Reuses `DiagramHost` | Depends on the module's declared commands |
+| Comments | Dock | `QDockWidget` | Threaded comments on the selected item |
+
+### Diagram host, layout, and plugins
+
+- `DiagramHost` is the only shell code a module talks to. It builds a toolbar from
+  `commands()`, a graph canvas for `surface=graph`, a table for `surface=table`, and a
+  timeline host for `surface=timeline`.
+- Graph surfaces build a deterministic DOT graph and call the layout engine. The
+  Graphviz process runs in a worker with a timeout; Qt draws node shapes, labels, and
+  arrowheads from the returned geometry. There is no `QtWebEngine`, embedded browser, or
+  external Graphviz window.
+- If Graphviz is missing, times out, or returns malformed JSON, the tab draws the
+  deterministic layered fallback and shows a banner. The project stays editable and the
+  save path is unchanged.
+- A module reads through `DiagramQuery` on one frozen snapshot; it does not import
+  another view or hold a live CRDT document. Selection is shared through
+  `SelectionBus` keyed by `(kind, id)`.
+- A module's edit commands return an `EditPlan`; `ProjectController` applies it in one
+  transaction, so undo, validation, and audit are identical to a built-in action.
+- A plugin may register a module or a `DiagramEnhancer`. Plugins are client-only,
+  disabled by default, allowlisted, and never loaded by the server. Missing plugin data
+  is preserved.
+
+### WBS and OBS
+
+- Trees are built from parent pointers, sorted by `position` then name. Position is a
+  scalar field used only for sibling order; it is not an array index.
+- Drag-and-drop reparenting validates against cycles before mutating the document.
+- WBS codes are computed for display and never edited.
+- Summary rows show rolled-up effort, cost, dates, and completion with a distinct
+  style. Milestones show a diamond.
+- A **Chart** tab renders the same tree with Graphviz in a read-only `QGraphicsView`.
+  The tree remains the editing surface; chart selection and tree selection stay in
+  sync. Chart mode is a projection, not a second hierarchy.
+- WBS and OBS are registered modules like every other view, so a plugin can add an
+  adjacent matrix or report without changing the shell.
+
+### Gantt
+
+- Custom `QGraphicsScene` with row virtualization: only visible rows create items.
+- Renders summary bars, task bars, milestones, dependency arrows, baselines, and
+  progress overlays; critical tasks use a distinct pattern and color.
+- Zoom by day/week/month/quarter; horizontal scrolling keeps the tree column fixed.
+- A "today" line shades effective non-working days from the calendar: the weekly
+  pattern, weekends toggle, user days off, and enabled holiday packs. Hovering a shaded
+  day names the rule or pack holiday.
+- Drag to move a bar is out of scope for 1.0; changes go through the task dialog to
+  avoid accidental rescheduling. Dragging creates dependencies.
+- Responsibility overlaps are computed from RACI `R` holders before the Gantt is shown.
+  If the project policy is `ask` and conflicts exist, a modal presents the choice below;
+  until it is resolved the view uses the warning-only schedule. The dialog is not shown
+  when there are no conflicts or when the project already stores `prevent` or `warn`.
+- `warn` draws a small amber overlap marker on each involved bar and row; the tooltip
+  names the member, the other task, and the shared working days.
+- `prevent` draws a responsibility-sequence badge on bars whose dates moved, and the
+  status bar reports how many tasks moved. Unresolved conflicts caused by hard
+  constraints remain marked and are listed in the integrity panel.
+
+```text
+┌─ Responsibility overlaps ──────────────────────────────────────────────┐
+│ 2 people are responsible for overlapping work:                         │
+│                                                                        │
+│ Alice Martin                                                           │
+│   Design (3–7 Mar)  ↔  Review (5–8 Mar)        shared: 5–7 Mar         │
+│ Bob Chen                                                               │
+│   Testing (9–11 Mar) ↔  Documentation (10–12 Mar)  shared: 10–11 Mar    │
+│                                                                        │
+│ Behavior                                                               │
+│   ( ) Prevent overlaps — move 3 tasks later; no dependency is added    │
+│   (•) Warn only — keep dates and mark the bars                         │
+│                                                                        │
+│   [x] Use as default for this project                                  │
+│   [ ] Use as default for future projects                               │
+│                                                                        │
+│                                            [Cancel]  [Apply]           │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+- The two checkboxes are independent. The project checkbox writes the shared
+  `resource_overlap_policy`; the future-projects checkbox writes the local client
+  default used when this user creates a project. Neither checked means the choice
+  applies to this generation only.
+- `Cancel` keeps the warning-only schedule without storing a policy, so the next
+  generation prompts again.
+- Viewers cannot persist a project policy. They see the dialog read-only (or the
+  warning markers) and can dismiss it; applying is disabled with an explanation.
+- The Gantt toolbar has **Overlap policy** with `Ask every time`, `Prevent overlaps`,
+  `Warn only`, and a link to the integrity findings. Changing it invalidates the
+  schedule for all connected clients.
+- If `prevent` cannot resolve a pair without violating a hard constraint, the apply
+  result says so and keeps the constraint; DYP does not silently claim success.
+
+### Calendar
+
+`Project > Calendar…` opens the calendar editor. It is available to owners and editors;
+viewers see the same calendar read-only in the Gantt.
+
+- **Working week.** Seven weekday toggles. Weekends (Saturday/Sunday) are non-working by
+  default; a "Weekends are non-working" checkbox turns both days into working days when
+  cleared. At least one working weekday is required.
+- **Days off.** A table of one-off and recurring entries with label, rule summary, next
+  occurrence, and enabled toggle. **Add day off** offers:
+  - a single date;
+  - an annual month/day;
+  - an offset from Easter Sunday (for example Good Friday −2, Easter Monday +1);
+  - the nth weekday of a month (1st–5th);
+  - the last weekday of a month.
+  Entries can be edited, disabled, or removed; a label is required. Recurring rules
+  preview their next occurrence so a mistake is visible before saving.
+- **Holiday packs.** France, United Kingdom, United States, Germany, Spain, Italy, and
+  Switzerland are listed with an enable checkbox, all off by default. Expanding a pack
+  shows its individual holidays with checkboxes; turning one off records its stable key
+  in `disabled_keys`. Disabling the whole pack hides its days but preserves those
+  per-holiday choices, so re-enabling restores them. Packs contain national/federal
+  holidays only; regional and cantonal holidays are out of scope. See
+  [Holiday packs](../reference/holiday-packs) for the included dates.
+- **Effect.** The Gantt shades all effective non-working days and shows the label/rule
+  on hover. Saving a calendar change reschedules every collaborator's Gantt. PERT is not
+  rescheduled and shows no dates; its durations and logical critical path are unchanged.
+
+### PERT
+
+- Two drawings of the same network, selected by the shared project setting
+  `pert_notation`: **activity-on-node** (AON, default) and **activity-on-arrow** (AOA,
+  classic PERT).
+- AON graph laid out by Graphviz in a deterministic DOT graph, then pannable and
+  zoomable. Nodes show expected duration, float, and critical state; edges show type and
+  lag. The module computes the nodes and edges; the layout engine computes geometry.
+  The deterministic layered fallback is used only when Graphviz is unavailable.
+- AOA draws event circles and activity arrows, with deterministic event numbering and
+  dashed zero-duration dummy arrows where the event graph needs them. Arrows show the
+  work package, duration, and duration float; event circles can show earliest/latest
+  **duration offsets**, not calendar dates. The inspector maps each arrow back to its
+  work package.
+- AOA is read-only and is available only while every dependency is finish-to-start with
+  zero lag. If the project contains another dependency type or lag, the toolbar explains
+  why AOA is unavailable and the view renders AON; the stored setting is not rewritten.
+- The PERT toolbar has an `AON` / `AOA` selector. Changing it redraws the view for every
+  collaborator but does not reschedule or change a duration, duration float, or logical
+  critical path. Viewers see
+  the selector read-only.
+- DYP does not choose the notation from the OS locale; the project setting is explicit so
+  all collaborators review the same drawing. See
+  [Localization and notation](./localization).
+- The side panel shows O/M/P, expected value, standard deviation, duration float,
+  logical critical path, and probability for a requested **target duration**. It never
+  asks for a target date.
+- PERT reads durations and dependencies only. It shows no calendar, planned dates, or
+  constraints. The graph is the same network as the Gantt; there is no separate PERT
+  model or second set of dates. With `duration_source=pert`, PERT expected durations
+  feed the Gantt; with `manual`, the PERT view keeps its estimates visible and says they
+  are not applied to the schedule.
+
+### RACI
+
+- Rows are work packages; columns are active members. Frozen headers keep context while
+  scrolling.
+- Derived cells are read-only and show provenance in the tooltip. Clicking a derived
+  cell offers "assign explicitly", which creates a manual assignment.
+- Explicit cells cycle R, A, C, I, none; the row header shows validation state.
+- Filters: unit, member, only incomplete, only missing accountable.
+- The matrix is computed from the derivation described in
+  [Methodology links](./methodology-links). Its resolved `R` column feeds the Gantt
+  responsibility-overlap check; `A`, `C`, and `I` do not.
+
+### FMEA
+
+- Flat table with item, failure mode, effect, cause, controls, S, O, D, RPN, risk %,
+  and an action group (action, owner, due date, status, promoted item). RPN and risk
+  percentage are derived and never editable.
+- **Scoring scale.** The FMEA toolbar exposes `Scoring scale…` for editors. One integer
+  scale applies to all three factors; the default is 1–10 and the supported range is
+  1–20. Saving a smaller range validates every stored score and refuses with the
+  offending rows listed; scores are never silently clamped. The setting is shared with
+  collaborators, so the same score means the same thing in every client.
+- **Criticality heatmap.** RPN cells are tinted by the ordered bands in project
+  settings, with a legend and an accessible label/tooltip (colour is never the only
+  signal). Defaults are green below 20%, yellow 20–39%, orange 40–59%, and red at 60%
+  and above, where the percentage is `RPN / fmea_scale_max³` rounded half-up.
+  `Criticality bands…` opens an editor with add/remove rows, a colour token, a required
+  label, and a live preview. The first band must start at 0%, bands must be
+  strictly increasing, and 1–8 bands must cover 0–100%; removing a band merges its
+  range into the band below. The setting is shared; the editor is available to
+  editors, and viewers see the same heatmap.
+- Sort by RPN or risk % descending; filter by item, owner, action status, or band.
+- **Action columns.** `View > Show FMEA actions` (also a toolbar toggle) hides the
+  action group for the current user only. Actions remain stored and are still included
+  in CSV and project-file exports; the preference is persisted in client settings and
+  defaults to shown. Hiding the group never changes selection, editing permissions, or
+  the "Promote action" context action.
+- "Promote action" opens a dialog that creates a work package and records the link.
+
+## Data flow
+
+```mermaid
+sequenceDiagram
+  participant UI as Views
+  participant C as ProjectController
+  participant D as DocumentSession
+  participant B as SnapshotBuilder
+  participant W as Worker thread
+  participant M as Qt models
+
+  UI->>C: edit request
+  C->>D: validate and apply CRDT transaction
+  D-->>B: observer event (debounced 75 ms)
+  B->>W: build snapshot at revision R
+  W-->>B: immutable snapshot + derived views
+  B->>M: replace snapshot if R is current
+  M-->>UI: repaint changed regions
+```
+
+- **Document to snapshot**: `dyp.collab` maps the Y document to frozen dataclasses.
+  The snapshot is the only thing views read.
+- **Derived values**: schedule, WBS codes, rollups, RACI, and RPN are computed from
+  the snapshot by `dyp-core`, never read from the document.
+- **Staleness**: every snapshot carries a revision token. A worker result whose token
+  is older than the current document revision is discarded.
+- **Debounce**: 50–100 ms (default 75 ms). A large project additionally coalesces
+  continuous edits with a 250 ms trailing refresh.
+- **Incremental refresh**: unchanged entity collections reuse model rows; a full model
+  reset is used only on first load or project switch.
+
+## Editing and undo
+
+- Every mutation goes through a controller command with a name, a validation step, and
+  a CRDT transaction. Commands are the unit of undo and of audit messages.
+- Validation is advisory inside the document but blocking in commands: for example, a
+  reparent that would create a cycle is refused before mutating.
+- Offline edits are indistinguishable from online edits until sync.
+- Undo uses a per-session undo manager tracking local origins only; redo is available
+  until a new edit is made.
+- Destructive actions confirm: delete summary with children, delete a unit with
+  members, remove a member with assignments, promote an FMEA action.
+- Concurrent remote edits arrive as CRDT updates; the UI refreshes without stealing
+  focus. If the selected entity disappears, selection moves to its parent.
+
+## Collaboration UI
+
+- Presence avatars in the toolbar, with a tooltip and "follow" action that scrolls the
+  current view to another user's selection.
+- Remote selections draw a colored outline; remote editing is not locked.
+- Comments dock shows threads for the selected item and an unread indicator per item.
+- The status bar shows connection state, pending local changes, and last successful
+  sync.
+- A reconnect banner appears after five seconds offline and offers "work offline" or
+  "retry".
+- No conflict dialogs: semantic conflicts surface in the integrity panel and as inline
+  warnings, consistent with [Collaboration](./collaboration).
+
+## Startup, login, and offline mode
+
+1. The client loads settings and the last project list from local cache.
+2. If a server URL is configured, it attempts a silent refresh; otherwise it opens the
+   login dialog or "work offline".
+3. Recent projects open from their local ystore immediately, with sync in the
+   background.
+4. Creating a project requires a server connection because project metadata is
+   server-side; working offline is supported only for projects already cached.
+5. Logout clears tokens, closes sockets, and optionally clears local caches after a
+   warning about unsynced changes.
+
+## Opening and saving project files
+
+`File > Open Project` accepts one `.dyp` file. In desktop-only mode it opens the
+project directly; when connected to a server it creates a new server project from the
+file, subject to the editor role and the configured project-file limit. There is no
+companion folder, manifest file, or attachment directory to select.
+
+`File > Export > Project file` writes the same single-file format. The client never
+writes `-wal`, `-shm`, or `-journal` siblings beside a `.dyp`; the desktop client
+builds it locally from a frozen snapshot and the project's attachment cache. The
+server does not receive an export request. Attachments travel inside the file. Opening
+a file with a missing or corrupt attachment fails before any project is created.
+
+## Exporting views and tables
+
+Every view has the same export action: `File > Export > View…` or `Ctrl+E` on the
+active tab. The dialog and file handling are owned by `ExportService`; modules only
+declare capabilities through `ExportSpec`.
+
+- Formats: **PNG**, **JPEG**, **WEBP**, and **PDF** for every diagram, tree, and table;
+  **XLSX** additionally for table surfaces. Every core module implements or declares
+  each supported output through the shared defaults; only plugins may omit formats and
+  disable them with a reason.
+- Scope: diagrams export their full extent (never just the visible scroll position);
+  tables default to **Current view** (filters, sorting, and visible columns) and offer
+  **Full table** for every row, still honouring column visibility. Hidden columns,
+  including FMEA action columns, are never exported; show them first.
+- The export dialog remembers format, scope, DPI, PDF page settings, and destination
+  per user. Defaults come from `[export]` in the client configuration.
+- Rendering is offscreen and off the UI thread for large views. A cancelled export
+  leaves no partial file; an export never mutates the document.
+- PDF is vector, with fit-to-page or tiled output and repeated table headers. Image
+  DPI is configurable up to the 100-megapixel safety cap.
+- XLSX workbooks use typed cells, frozen headers, autofilter, sized columns, and the
+  FMEA heatmap fills. One or more worksheets are allowed (data first, optional legend
+  or continuation), but hidden view columns are omitted. Values are written, not
+  formulas. Strings that could be interpreted as spreadsheet formulas are neutralized.
+- Every project member, including a viewer, can export locally. The action renders data
+  the user can already read and has no server-side authorization step.
+- Exports are local files and are not uploaded or audited. The server never learns that
+  an export happened; only a server CLI export is audited.
+
+See [Exporting views](../reference/exporting) for the format matrix, limits, and file
+naming.
+
+## Settings
+
+| Setting | Stored | Notes |
+|---|---|---|
+| Server URL | Client settings | Validated on save |
+| Theme (system/light/dark) | Client settings | Follows OS by default |
+| Language | Client settings | English in 1.0; translation-ready |
+| Default view | Client settings | Per user |
+| Default responsibility-overlap policy | Client settings | Seeds new projects this user creates: `ask`, `prevent`, or `warn`. A project's stored setting always wins |
+| Default PERT notation | Client settings | Seeds new projects this user creates: `aon` or `aoa`. A project's stored setting always wins |
+| Show FMEA actions | Client settings | Per-user default for the action columns; the project document always stores the actions |
+| Export defaults | Client settings | Directory, image DPI, PDF page size/orientation/layout, and title/legend preference; used by the next export dialog |
+| Local cache location | Client settings (read-only unless overridden) | Requires restart |
+| Sync diagnostics | Session only | Message counts, latency, state vector size |
+
+Server-side settings are managed in `config.toml` and the TUI, not in the client.
+
+## Keyboard and accessibility
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+N` | New work package under selection |
+| `Ctrl+Shift+N` | New child item |
+| `F2` | Rename |
+| `Delete` | Delete selection with confirmation |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+F` | Search items |
+| `Ctrl+G` | Go to item by WBS code |
+| `Ctrl+Shift+S` | Sync now |
+| `Ctrl+E` | Export the active view or table |
+| `Ctrl+,` | Settings |
+| `F1` | Help for the current view |
+
+- Every action is reachable from menus; shortcuts are accelerators, not the only path.
+- Focus order is logical, tables and trees are keyboard navigable, and dialogs trap
+  focus correctly.
+- Critical state is never conveyed by color alone: critical tasks use a pattern and a
+  label, warnings use icons and text.
+- The UI honors OS font scaling and high-DPI; minimum supported window is 1024×700.
+- Screen-reader names are set on custom graphics items and matrix cells.
+- Strings are externalized with Qt `.ts` files; layouts tolerate 30 % expansion.
+
+## Failure handling
+
+- Unhandled exceptions are logged with a crash ID and shown in a dialog that offers to
+  open the log directory; the local ystore keeps unsynced edits.
+- Network errors are classified (offline, auth, forbidden, server, protocol) and
+  rendered with a next action, not a raw stack trace.
+- A failed save is impossible in the local-first model; a failed sync is retried.
+- A document that fails schema migration opens read-only with an explanation and a
+  link to the server administrator.
+- `QT_QPA_PLATFORM=offscreen` is used for automated UI tests; the app must start
+  without a display for CI.
+
+## Platform notes
+
+| Platform | Considerations |
+|---|---|
+| Windows | Bundled Qt plugins; per-user data under `%LOCALAPPDATA%`; no console window in the GUI build |
+| macOS | App bundle, menu bar integration, notarization; data under `~/Library/Application Support` |
+| Linux | X11 and Wayland via Qt; desktop file and icon in packages; data under `$XDG_DATA_HOME` |
+
+## Testing the client
+
+- `pytest-qt` tests run offscreen against a fake API and an in-memory document.
+- Model tests cover snapshot-to-Qt-model mapping, sorting, filtering, and edit commands.
+- A smoke test launches the app, opens a fixture project, switches every tab, and exits.
+- Manual checklists cover SSH-forwarded displays, high-DPI, dark mode, and each OS.

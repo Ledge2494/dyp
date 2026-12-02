@@ -1,0 +1,9 @@
+{
+  "label": "Reference",
+  "position": 3,
+  "link": {
+    "type": "generated-index",
+    "title": "Reference",
+    "description": "Configuration keys, command-line interface, file formats, and terminology."
+  }
+}

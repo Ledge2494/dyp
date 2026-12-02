@@ -1,0 +1,288 @@
+---
+title: Server
+sidebar_position: 11
+description: Server process model, TUI and headless modes, SSH and tmux constraints, startup checks, logging, and deployment examples.
+---
+
+# Server
+
+The server is one Python process running a single asyncio loop. It hosts the REST API,
+the collaboration WebSocket, the room manager, storage, scheduled maintenance, and
+either an Urwid terminal dashboard or no UI at all.
+
+## Modes
+
+| Mode | Entry point | UI | Use |
+|---|---|---|---|
+| TUI | `dyp-server` or `dyp server` | Urwid dashboard | Small team; administrator over SSH or tmux |
+| Headless | `dyp-server serve --no-tui` | None | systemd, container, unattended host |
+| Embedded | Started by the desktop client | None | Single-user desktop; bound to loopback |
+| Full binary | `dyp server ...` | Same as above | Single download for both roles |
+
+All modes share the FastAPI application, the room manager, and the storage layer.
+
+## Process model
+
+```mermaid
+flowchart TD
+  START["Process start"] --> CFG["Parse config, CLI, env"]
+  CFG --> LOCK{"Acquire data dir lock"}
+  LOCK -->|"busy"| EXIT["Exit 1 with owner info"]
+  LOCK -->|"ok"| LOG["Configure logging"]
+  LOG --> MIG["Run migrations"]
+  MIG --> PROBE["Probe storage and writable dirs"]
+  PROBE --> BIND["Bind REST + WebSocket"]
+  BIND --> MODE{"TUI?"}
+  MODE -->|"yes"| TUI["Start Urwid dashboard"]
+  MODE -->|"no"| HEAD["Run headless asyncio loop"]
+  TUI --> SERVE["Serve until signal"]
+  HEAD --> SERVE
+  SERVE --> STOP["Graceful shutdown"]
+```
+
+- **One worker, one process.** Rooms and presence live in memory, so multiple uvicorn
+  workers would partition the collaboration state. Scaling is vertical; sharding by
+  project is a later design.
+- The REST app and the WebSocket share the same loop and the same metadata engine.
+- Blocking work (SQLAlchemy metadata queries, file I/O, imports, CLI exports) runs in the
+  threadpool; CPU-bound derivations run in a bounded executor.
+- The data directory lock (`server.lock`) prevents two servers from opening the same
+  SQLite databases. The lock records PID and hostname for diagnostics.
+
+## Requirement: exactly one server per data directory
+
+SQLite WAL assumes a single writer process. Starting a second server on the same data
+directory is refused. A second desktop instance uses the first instance's embedded
+server through a local socket instead of starting another one.
+
+## TUI
+
+```text
++--------------------------------------------------------------------------------+
+| DYP server 1.0.0   dyp.example.com   up 3d 04h   ready   CPU 4%  MEM 212 MB     |
++--------------------------------------------------------------------------------+
+| Overview | Projects | Users | Sessions | Logs | Storage | Settings             |
++--------------------------------------------------------------------------------+
+| Status                                                                         |
+|   API            listening on 127.0.0.1:8787                                    |
+|   WebSocket      12 connected clients, 4 active rooms                           |
+|   Database       dyp.sqlite3, 18 MB, WAL, integrity ok                          |
+|   Blob backend   filesystem, 1.2 GB used                                        |
+|   Last backup    2026-11-22 02:00 UTC, verified, 412 MB                         |
+|   Warnings       2 projects over 75% of the document size limit                |
+|                                                                                |
+| Recent activity                                                                |
+|   12:04  alice   opened project Apollo                                         |
+|   12:03  bob     imported plan-v3.xml (128 items, 2 warnings)                  |
+|   11:58  system  compacted Apollo (1,204 updates)                              |
++--------------------------------------------------------------------------------+
+| F1 Help  F2 Projects  F5 Refresh  F9 Backup  Q Quit                            |
++--------------------------------------------------------------------------------+
+```
+
+### Tabs
+
+| Tab | Contents | Actions |
+|---|---|---|
+| Overview | Health, counters, recent activity | Refresh, run backup |
+| Projects | Name, owner, members, size, last edit, archived | Archive, restore, open details; export is the `dyp-server project export` CLI command, not a TUI action |
+| Users | Username, display name, admin, active, last login | Create, deactivate, reset password |
+| Sessions | Connected users, project, role, since, client version | Revoke session |
+| Logs | Tail of structured logs, filter by level | Pause, copy line, open log file |
+| Storage | Database and blob usage, backup list, free space | Create backup, verify, restore |
+| Settings | Effective configuration, paths, versions | Reload, validate, open config |
+
+The TUI never edits project documents; that is the GUI client's job. It manages
+accounts, projects, sessions, backups, and server state.
+
+### SSH and tmux compatibility
+
+- Urwid runs on the alternate screen and restores the terminal on exit, including on
+  `Ctrl-C`.
+- Supported terminal: any `TERM` with at least 80×24 and 16 colors; 256 colors are used
+  when advertised, with a 16-color fallback palette.
+- No mouse-only action; every action has a key.
+- Resize events redraw the layout; minimum size shows a message instead of a broken
+  screen.
+- The server does not require a TTY. When stdin or stdout is not a TTY, it starts
+  headless and logs a warning; `--no-tui` makes this explicit for systemd.
+- The TUI does not rely on clipboard, OSC 52, hyperlinks, or truecolor, so it behaves
+  in `tmux`, `screen`, and SSH sessions with `TERM=xterm-256color`.
+- `q` or `Ctrl-C` exits the dashboard; `Ctrl-C` is handled once and does not leave the
+  terminal in raw mode.
+
+```python
+# Sketch of the integration; uvicorn runs as a task on the same loop.
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None))
+task = loop.create_task(server.serve())
+event_loop = urwid.AsyncioEventLoop(loop=loop)
+ui = urwid.MainLoop(root, palette, event_loop=event_loop, unhandled_input=on_key)
+ui.run()          # returns on quit
+server.should_exit = True
+loop.run_until_complete(task)
+```
+
+## Headless mode
+
+`dyp-server serve --no-tui` is the production default. It:
+
+- requires no TTY and writes logs to stdout or a configured file,
+- handles `SIGTERM` and `SIGINT` by stopping new connections, flushing rooms, closing
+  databases, and exiting 0 within 30 seconds (then force-exits),
+- exposes `/healthz` and `/readyz` for supervisors,
+- returns exit code 1 on startup failure with a one-line reason on stderr.
+
+## CLI
+
+```text
+dyp-server serve [--host H] [--port P] [--no-tui] [--config PATH]
+dyp-server user create|list|passwd|deactivate
+dyp-server project list|archive|restore|export|import
+# `export` is the only server-side export path and is audited.
+dyp-server backup create|list|verify|restore
+dyp-server config show|path|validate
+dyp-server doctor
+dyp-server version
+```
+
+- `--json` makes list and status commands machine-readable.
+- Destructive commands require `--yes` in non-interactive use.
+- `dyp-server doctor` checks Python and SQLite versions, configuration validity, data
+  directory permissions, pending migrations, port availability, blob backend
+  reachability, and clock skew. Exit code 0 means all checks passed; 1 means at least
+  one failed; 2 means warnings only.
+- The command tree is documented in [CLI reference](../reference/cli).
+
+## Startup checks
+
+| Check | Failure behaviour |
+|---|---|
+| Config parses and validates | Exit 1 with the field path |
+| Data directory exists and is writable | Exit 1 |
+| Loader lock is free | Exit 1, report owning PID and host |
+| SQLite version supports WAL and JSON | Exit 1 |
+| Migrations succeed | Restore pre-migration backup; exit 1 |
+| Metadata database integrity | Refuse to start; point to backups |
+| Blob backend reachable | Start degraded; readiness 503 |
+| Port available | Exit 1 |
+| Public URL uses HTTPS when bound to a non-loopback address | Warning, not fatal |
+| Clock skew against last audit timestamp | Warning above 5 minutes |
+
+## Logging
+
+- Structured logs through the standard library `logging` with a JSON formatter:
+  `ts`, `level`, `logger`, `msg`, `request_id`, `user_id`, `project_id`,
+  `duration_ms`, `extra`.
+- Development mode uses a human-readable format; production defaults to JSON.
+- The access log records method, path, status, duration, and request ID, but not query
+  strings containing tickets or bodies.
+- Secrets, passwords, tokens, and S3 credentials are never logged. The redaction list
+  is tested.
+- Log level comes from configuration or `DYP_LOG_LEVEL`; per-logger overrides are
+  supported.
+- File logging rotates by size (default 20 MiB) and keeps 14 files, compressing older
+  ones.
+
+## Deployment
+
+### systemd
+
+```ini
+[Unit]
+Description=DYP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dyp
+Group=dyp
+WorkingDirectory=/var/lib/dyp
+ExecStart=/opt/dyp/dyp-server serve --no-tui --config /etc/dyp/config.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dyp
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Run as an unprivileged user. The data directory should be mode `0700`; the
+configuration file `0640`. The server does not need root and does not open ports below
+1024.
+
+### Reverse proxy (Caddy)
+
+```text
+dyp.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Caddy handles WebSocket upgrades automatically and provisions TLS. For nginx, the
+location must forward the upgrade headers:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 3600s;
+}
+```
+
+Set `server.public_url` to the external HTTPS URL so generated links and CORS decisions
+are correct. Terminate TLS at the proxy; the server itself speaks HTTP on loopback.
+
+### Container
+
+A container runs the headless mode with a mounted data volume and a non-root user. The
+SQLite data directory must be a local volume, not a network filesystem. Expose only the
+proxy port, not the server port, to untrusted networks.
+
+## Embedded mode
+
+- The desktop client starts the same application with a random loopback port, a
+  process-local admin token, and the user's data directory.
+- The embedded server disables the TUI and the admin HTTP endpoints that assume a
+  multi-user deployment; health endpoints remain available on loopback.
+- It stops when the client exits, after flushing rooms.
+- A second client instance does not start a second embedded server; it contacts the
+  first instance through a local socket and focuses its window.
+
+## Failure handling
+
+| Event | Behaviour |
+|---|---|
+| Room document fails to load | Room stays closed; project marked degraded; clients get 1011 |
+| WebSocket handler raises | Connection closes with 1011; traceback logged with request ID |
+| Metadata write fails | Request returns 503; no partial transaction |
+| Disk below threshold | New uploads/imports refused; editing continues |
+| Blob backend down | Readiness 503; attachments fail; editing continues |
+| Migration fails | Pre-migration backup restored; process exits 1 |
+| Graceful shutdown times out | Process exits 1 after logging unflushed rooms |
+| Clock skew detected | Warning in TUI and logs; no automatic change to data |
+
+## Observability
+
+- `/healthz`, `/readyz`, and `/version` are always available.
+- The TUI Overview shows connections, rooms, document sizes, queue depth, and recent
+  errors.
+- Prometheus metrics are out of scope for 1.0; structured logs are the supported
+  integration point. The metrics interface is reserved.
+
+## Related requirements
+
+- `ADM-01` to `ADM-05` in [Requirements](./requirements)
+- API details in [API](./api)
+- Paths and pragmas in [Storage](./storage)

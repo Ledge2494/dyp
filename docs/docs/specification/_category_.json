@@ -1,0 +1,9 @@
+{
+  "label": "Specification",
+  "position": 2,
+  "link": {
+    "type": "generated-index",
+    "title": "Specification",
+    "description": "Goals, requirements, architecture, and the design of every DYP subsystem."
+  }
+}

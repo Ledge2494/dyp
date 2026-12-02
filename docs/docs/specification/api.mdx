@@ -1,0 +1,330 @@
+---
+title: API
+sidebar_position: 8
+description: REST endpoints, authentication, error envelope, WebSocket handshake, pagination, and versioning for the DYP server.
+---
+
+# API
+
+The server exposes a JSON REST API under `/api/v1` and one binary WebSocket endpoint
+per project. The desktop client, the TUI, scripts, and future integrations all use the
+same API. The OpenAPI schema is generated from the FastAPI application.
+
+## Conventions
+
+| Aspect | Rule |
+|---|---|
+| Base path | `/api/v1` |
+| Encoding | JSON, UTF-8; timestamps RFC 3339 UTC; dates `YYYY-MM-DD` |
+| Authentication | `Authorization: Bearer <access_token>` |
+| Content type | `application/json` except uploads and downloads |
+| IDs | UUID strings; project and user IDs appear in paths |
+| Pagination | Cursor-based (`limit`, `cursor`) |
+| Errors | Envelope with a stable `code` and a `request_id` |
+| Idempotency | `PUT` and `DELETE` are idempotent; `POST` is not |
+| Concurrency | Project metadata uses `version` with `If-Match`; documents use CRDT |
+
+## Authentication
+
+Access tokens are signed JWTs valid for 60 minutes. Refresh tokens are opaque,
+random, stored hashed, rotated on every use, and valid for 30 days. Passwords are
+hashed with Argon2id.
+
+```plantuml
+@startuml
+actor User
+participant "Qt client" as C
+participant "FastAPI" as API
+database "Metadata DB" as DB
+
+User -> C : username + password
+C -> API : POST /auth/login
+API -> DB : load user, verify Argon2id
+API -> DB : store hashed refresh token
+API --> C : access_token, refresh_token, expires_in
+C -> API : GET /projects (Bearer)
+API --> C : projects
+C -> API : POST /projects/{id}/ws-ticket
+API --> C : ticket
+C -> API : WSS /ws/projects/{id}?ticket=...
+@enduml
+```
+
+Token claims: `sub` (user ID), `iat`, `exp`, `jti`, `ver` (token format version).
+Roles are **not** in the token; project roles are read from the database on every
+request so a demotion takes effect immediately.
+
+| Endpoint | Method | Auth | Purpose |
+|---|---|---|---|
+| `/auth/login` | POST | No | Exchange credentials for tokens |
+| `/auth/refresh` | POST | No | Rotate a refresh token |
+| `/auth/logout` | POST | Yes | Revoke a refresh token |
+| `/auth/me` | GET | Yes | Current user profile |
+| `/auth/password` | POST | Yes | Change own password |
+
+Login request and response:
+
+```http
+POST /api/v1/auth/login
+{ "username": "alice", "password": "correct horse battery staple" }
+
+200 OK
+{
+  "access_token": "eyJ...",
+  "refresh_token": "opaque-random-value",
+  "token_type": "bearer",
+  "expires_in": 3600,
+  "user": { "id": "0190...", "username": "alice", "display_name": "Alice",
+            "is_admin": false }
+}
+```
+
+Failed logins return `401 invalid_credentials` regardless of whether the username
+exists. After 5 failures in 15 minutes the account is locked for 15 minutes and the
+response is `429 account_locked`.
+
+## Users and administration
+
+| Endpoint | Method | Role | Purpose |
+|---|---|---|---|
+| `/users` | GET | Admin | List and search users |
+| `/users` | POST | Admin | Create a user |
+| `/users/{id}` | GET | Admin or self | Read a user |
+| `/users/{id}` | PATCH | Admin | Update profile, admin flag, active flag |
+| `/users/{id}` | DELETE | Admin | Deactivate (not hard delete) |
+| `/users/{id}/password-reset` | POST | Admin | Issue a one-time reset token |
+
+Deactivating a user revokes refresh tokens and closes their WebSocket sessions at the
+next message. Historical audit entries keep the user ID.
+
+## Projects
+
+| Endpoint | Method | Role | Purpose |
+|---|---|---|---|
+| `/projects` | GET | Member | List projects visible to the caller, including archived with `include_archived=true` |
+| `/projects` | POST | Any authenticated user | Create a project and its initial document |
+| `/projects/{id}` | GET | Member | Project metadata and current document revision |
+| `/projects/{id}` | PATCH | Owner | Rename, change description, currency, timezone |
+| `/projects/{id}/settings` | PATCH | Editor | Update project settings (`duration_source`, `rollup_weight`, `resource_overlap_policy`, `pert_notation`, `fmea_scale_min`, `fmea_scale_max`, `fmea_thresholds`) |
+| `/projects/{id}/archive` | POST | Owner | Archive; connected clients go read-only |
+| `/projects/{id}/restore` | POST | Owner | Restore an archived project |
+| `/projects/{id}/members` | GET | Member | List memberships |
+| `/projects/{id}/members` | POST | Owner | Add a member with a role |
+| `/projects/{id}/members/{user_id}` | PATCH | Owner | Change a role |
+| `/projects/{id}/members/{user_id}` | DELETE | Owner | Remove a member |
+| `/projects/{id}/snapshot` | GET | Member | Derived project JSON for reports and the TUI |
+| `/projects/{id}/ws-ticket` | POST | Member | Mint a one-time collaboration ticket |
+
+Project creation accepts `name`, optional `description`, `currency` (ISO 4217,
+default from server settings), `timezone` (IANA), and optional `settings`:
+`duration_source` (`manual` or `pert`), `rollup_weight` (`effort`, `duration`, or
+`equal`), `resource_overlap_policy` (`ask`, `prevent`, or `warn`), `pert_notation`
+(`aon` or `aoa`), `fmea_scale_min`, `fmea_scale_max`, and `fmea_thresholds`. The FMEA
+scale is one integer range shared by O, S, and D; thresholds are an ordered array of
+1–8 `{min_percent, color, label}` bands starting at 0%; every label is non-empty. The client sends the creating
+user's future-project defaults; the server falls back to `[defaults]` in its
+configuration, then to `ask` for the overlap policy, `aon` for the PERT notation, and
+`1`/`10` for the FMEA scale. It creates the root work item, a default calendar, and an
+empty document.
+
+`PATCH /projects/{id}/settings` changes the same fields in a CRDT transaction and bumps
+the project version. A policy change invalidates derived schedules for connected
+clients; a `pert_notation` change invalidates only PERT layouts, not the schedule. An
+FMEA scale change is rejected with `422 fmea_score_out_of_range` if any stored score
+falls outside the new range; thresholds must satisfy the 1–8 band, 0% first, strictly
+increasing, and no-gap rules or the request fails with `422 validation_failed`. FMEA
+changes invalidate only derived risk/heatmap values, never schedule dates. The response
+is the updated settings object; unknown keys are rejected with `validation_error`, and
+a viewer receives `403 forbidden`.
+
+`GET /projects/{id}/snapshot` returns metadata plus entity arrays in the format of
+[File formats](../reference/file-formats), without attachments. It also returns the
+top-level `extensions` object when the project has module/plugin data; the server
+treats those namespaces as opaque and never interprets them. Derived values (schedule,
+RACI, RPN) are included only with `?derive=true`, computed server-side by the shared
+core. The snapshot is read-only and does not replace the CRDT document.
+
+The API has no endpoint that lists, enables, or executes diagram modules or plugins.
+Registration is a client concern; the server only stores and returns extension data.
+JSON and `.dyp` files preserve every namespace; MSPDI and CSV omit them.
+
+Project metadata updates use optimistic concurrency:
+
+```http
+PATCH /api/v1/projects/0190...
+If-Match: "7"
+{ "name": "Apollo rollout" }
+
+409 Conflict when the current version is not 7
+```
+
+## Import and attachments
+
+| Endpoint | Method | Role | Purpose |
+|---|---|---|---|
+| `/projects/{id}/import` | POST | Editor | Import MSPDI, JSON, or a single-file `.dyp` project |
+| `/projects/{id}/attachments` | POST | Editor | Upload an attachment (multipart) |
+| `/projects/{id}/attachments/{attachment_id}` | GET | Member | Download an attachment |
+| `/projects/{id}/attachments/{attachment_id}` | DELETE | Editor | Delete an attachment |
+
+Import is a server-side document transaction against the live room: the server
+applies the parsed entities to the room document and broadcasts the resulting
+updates, so connected clients converge without reconnecting. MSPDI and JSON imports
+are synchronous and limited to 20 MiB. A `.dyp` project file is streamed to `tmp/`,
+validated, and imported in a worker up to `storage.max_project_file_bytes` (2 GiB by
+default); the response is returned when the import completes. `server.max_request_bytes`
+governs normal requests; the streamed `.dyp` path uses
+`storage.max_project_file_bytes` instead. The response is an import report:
+
+```json
+{
+  "imported": { "items": 128, "dependencies": 96, "members": 12 },
+  "warnings": [
+    { "code": "calendar_approximated", "message": "MS Project calendar reduced to weekdays and days off" }
+  ],
+  "unsupported": [
+    { "element": "Assignment.CostRateTable", "count": 12 }
+  ]
+}
+```
+
+There is no HTTP export endpoint. Every export — view/table images and XLSX, and
+project/data formats `.dyp`, MSPDI, JSON, and CSV — is produced by the client from a
+frozen snapshot. The server never receives an export request and cannot log one. The
+only server-side export is `dyp-server project export`, run by an administrator from
+the CLI; that command writes the audit entry. Attachments remain downloadable through
+the API so the client can assemble a complete `.dyp`.
+
+## Backups, audit, and operations
+
+| Endpoint | Method | Role | Purpose |
+|---|---|---|---|
+| `/admin/backups` | GET | Admin | List backups |
+| `/admin/backups` | POST | Admin | Create a consistent backup |
+| `/admin/backups/{id}/restore` | POST | Admin | Restore; disconnects clients |
+| `/admin/audit` | GET | Admin | Query audit events |
+| `/admin/sessions` | GET | Admin | List active sessions |
+| `/admin/sessions/{id}` | DELETE | Admin | Revoke a session |
+| `/admin/storage` | GET | Admin | Blob backend health and usage |
+| `/healthz` | GET | No | Liveness |
+| `/readyz` | GET | No | Readiness (DB and storage reachable) |
+| `/version` | GET | No | Server version and API version |
+
+`/healthz` returns `200` while the process is alive. `/readyz` returns `200` only when
+migrations are complete, the metadata database is writable, and the configured blob
+backend answers a cheap probe; otherwise `503` with a reason. Neither endpoint leaks
+paths or credentials.
+
+## Pagination, filtering, limits
+
+List endpoints accept:
+
+```text
+?limit=50&cursor=eyJpZCI6...&q=apollo&include_archived=false
+```
+
+- `limit` defaults to 50, maximum 200.
+- `cursor` is opaque; clients must not construct it.
+- Responses are `{ "items": [...], "next_cursor": "..." }`; `next_cursor` is null on
+  the last page.
+- Filters are documented per endpoint; unknown parameters are rejected with
+  `400 validation_failed`.
+
+Request limits: JSON bodies 10 MiB, attachments 100 MiB, MSPDI/JSON imports 20 MiB,
+`.dyp` project files `storage.max_project_file_bytes` (2 GiB default), header size
+16 KiB, 100 concurrent requests per worker. Attachments stream; they are
+not buffered into memory.
+
+## Errors
+
+```json
+{
+  "error": {
+    "code": "project_not_found",
+    "message": "Project not found",
+    "details": {},
+    "request_id": "01J..."
+  }
+}
+```
+
+| HTTP | Code | Meaning |
+|---|---|---|
+| 400 | `validation_failed` | Malformed or invalid input; `details` lists fields |
+| 401 | `unauthenticated` | Missing, expired, or invalid access token |
+| 401 | `invalid_credentials` | Login failed |
+| 403 | `forbidden` | Authenticated but not allowed |
+| 404 | `not_found` | Resource does not exist or is not visible |
+| 409 | `conflict` | Version mismatch or duplicate membership |
+| 413 | `payload_too_large` | Body over the configured limit |
+| 413 | `project_file_too_large` | `.dyp` file or its attachments exceed the configured limits |
+| 415 | `unsupported_media_type` | Wrong content type |
+| 422 | `invalid_project_file` | `.dyp` container failed validation |
+| 422 | `fmea_score_out_of_range` | A proposed FMEA scale would leave at least one stored score outside the range; `details` lists the offending rows |
+| 422 | `import_failed` | Import aborted; report in `details` |
+| 426 | `client_too_old` | Client version below the server minimum |
+| 429 | `rate_limited` | Too many requests; see `Retry-After` |
+| 503 | `storage_unavailable` | Blob backend or database unavailable |
+| 500 | `internal_error` | Unhandled error; `request_id` correlates logs |
+
+`request_id` is generated per request, returned in the body and the
+`X-Request-ID` header, and included in structured logs. Internal errors never expose
+stack traces to clients.
+
+## Rate limits
+
+| Scope | Limit | Headers |
+|---|---|---|
+| Login per IP and username | 5 per 15 minutes | `Retry-After` |
+| Authenticated requests per user | 600 per minute | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
+| WebSocket tickets per user | 10 per minute | Same |
+| Import per project | 1 concurrent | `409 import_in_progress` |
+
+## WebSocket handshake and close codes
+
+```http
+POST /api/v1/projects/0190.../ws-ticket
+Authorization: Bearer ...
+```
+
+```json
+{ "ticket": "base64url-32-bytes", "expires_in": 60, "role": "editor" }
+```
+
+Then connect to `wss://host/ws/projects/0190...?ticket=...`. The server validates and
+consumes the ticket before joining the room. A failed handshake is accepted and then
+closed with a code, because some proxies rewrite HTTP upgrade errors.
+
+| Close code | Meaning |
+|---|---|
+| 1000 | Normal closure (client left the project) |
+| 1011 | Internal error while handling the socket |
+| 4401 | Missing, expired, or already used ticket |
+| 4403 | Role does not permit the requested action |
+| 4404 | Project not found, archived, or deleted |
+| 4406 | Document schema version is newer than the server supports |
+| 4409 | Message too large or rate limit exceeded |
+| 4429 | Room is full |
+
+The client treats 4401 as "reauthenticate", 4403/4404 as "read-only or leave", 4406 as
+"upgrade required", and 4409 as "slow down"; all others use exponential backoff.
+
+## Versioning and compatibility
+
+- The path version (`v1`) changes only for breaking changes.
+- Additive fields and endpoints are allowed within `v1`; clients ignore unknown
+  fields.
+- Deprecations are announced with `Deprecation` and `Sunset` headers and documented in
+  release notes.
+- The server advertises `min_client_version`; older clients receive
+  `426 client_too_old` with the minimum in `details`.
+- Document schema compatibility is enforced by the collaboration socket (4406), not
+  by REST.
+- OpenAPI is served at `/api/v1/openapi.json` and `/api/v1/docs` only when
+  `server.expose_openapi = true` (default false for production, true in development).
+
+## Related requirements
+
+- `ADM-01` to `ADM-05` in [Requirements](./requirements)
+- Authentication and authorization details in [Security](./security)
+- Server configuration in [Configuration](../reference/configuration)

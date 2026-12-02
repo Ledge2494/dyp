@@ -1,0 +1,153 @@
+---
+title: Glossary
+sidebar_position: 4
+description: Project management and technical terms used throughout the DYP documentation.
+---
+
+# Glossary
+
+Terms are grouped by domain. Where a term has a precise meaning in DYP that differs
+from common usage, the DYP meaning is stated.
+
+## Product and project management
+
+| Term | Meaning |
+|---|---|
+| **DYP** | "Do your project", pronounced "dwipe". The application described here. |
+| **Project** | One document containing a work breakdown, organization, schedule, assignments, risks, and comments. |
+| **WBS** | Work Breakdown Structure. The hierarchy of deliverables and work packages. In DYP it is the `items` tree. |
+| **WBS code** | The dotted outline number (`1.2.3`) shown for an item. Derived from tree position, never stored. |
+| **Work package** | A leaf item that can be scheduled, assigned, and estimated. |
+| **Summary task** | An item with children. Its dates and effort roll up from its descendants. |
+| **Milestone** | A zero-duration marker with a single date. It cannot have children. |
+| **OBS** | Organization Breakdown Structure. The hierarchy of units and their managers. In DYP it is the `org_units` tree. |
+| **Unit** | A node in the OBS, such as a department or team. Each unit may have one manager. |
+| **Member** | A person who can be assigned to work. Members belong to zero or one OBS unit. |
+| **RACI** | Responsibility matrix with four roles: Accountable, Responsible, Consulted, Informed. |
+| **Accountable (A)** | The one person who answers for the outcome. Exactly one per work package when the project requires it. |
+| **Responsible (R)** | A person who performs the work. More than one is allowed. |
+| **Consulted (C)** | A person whose input is required before or during the work. |
+| **Informed (I)** | A person kept up to date on progress. |
+| **Derived assignment** | A RACI entry computed from the OBS, such as the unit manager becoming accountable. |
+| **Manual override** | An explicit RACI entry that wins over derivation for that item and member. |
+| **Provenance** | The recorded origin of a RACI entry: derived, explicit, manual override, or inherited. |
+| **Gantt chart** | A timeline view of items with bars, dependencies, and a critical-path highlight. |
+| **Dependency** | A directed link between two items that constrains their dates. |
+| **FS** | Finish-to-Start: the successor starts after the predecessor finishes, plus lag. |
+| **SS** | Start-to-Start: the successor starts no earlier than the predecessor starts, plus lag. |
+| **FF** | Finish-to-Finish: the successor finishes no earlier than the predecessor finishes, plus lag. |
+| **SF** | Start-to-Finish: the successor finishes no earlier than the predecessor starts, plus lag. |
+| **Lag** | A delay added to a dependency, in working days. Negative lag is a lead. |
+| **Critical path** | The chain of items whose total float is zero; it determines the project finish. |
+| **Total float** | How much an item can slip without delaying the project finish. |
+| **Near-critical** | An item whose total float is small but nonzero, highlighted as a warning. |
+| **Baseline** | A frozen copy of planned dates, durations, and effort used for variance. |
+| **Percent complete** | Progress of an item, from 0 to 100. |
+| **PERT** | Program Evaluation and Review Technique. Three-point estimating with optimistic, most likely, and pessimistic durations. PERT is a duration-only layer: it reads durations and dependencies, produces expected duration, duration float, and the logical critical path, and never uses calendar dates. The Gantt projects those durations onto the calendar. PERT can be drawn activity-on-node or activity-on-arrow. |
+| **Activity-on-node (AON)** | PERT notation in which work packages are nodes and dependencies are arrows. DYP's default PERT drawing. |
+| **PDM** | Precedence Diagramming Method: the activity-on-node network with finish-to-start, start-to-start, finish-to-finish, and start-to-finish dependencies. |
+| **Activity-on-arrow (AOA)** | Classic PERT notation in which events are nodes and activities are arrows. DYP's read-only alternative for finish-to-start networks with zero lag; dummy arrows express logic. |
+| **MPM** | *Méthode des potentiels Metra*, the French activity-on-node method. It uses the same precedence data as AON PERT. |
+| **EKN / VKN / VPN** | German network-planning terms: *Ereignisknotennetzplan* (event-on-node, PERT), *Vorgangsknotennetzplan* (activity-on-node, MPM), and *Vorgangspfeilnetzplan* (activity-on-arrow, CPM). |
+| **PERT notation** | The project setting `pert_notation` (`aon` or `aoa`). It selects the drawing only and never changes durations, duration float, or the logical critical path. PERT has no dates. |
+| **Expected duration** | PERT estimate `(O + 4M + P) / 6`, in working days. |
+| **Standard deviation** | PERT spread `(P − O) / 6`, used for probability estimates. |
+| **Responsibility overlap** | Two scheduled work packages that share a member in role R for at least one working day. It is computed from the RACI matrix and shown on the Gantt. |
+| **Prevent overlaps** | The overlap policy that delays shared-responsibility tasks one after another in a derived schedule. It does not create dependency rows and is not full resource leveling. |
+| **Warn only** | The overlap policy that keeps dates unchanged and marks both bars and rows with a discrete overlap indicator. |
+| **FMEA** | Failure Mode and Effects Analysis. A table of failure modes, their effects, causes, and controls, with a project-wide scoring scale and criticality heatmap. |
+| **Failure mode** | A specific way a work package can fail. |
+| **Severity / Occurrence / Detection** | The three FMEA scores, each an integer on the project's shared scale (default 1–10); higher severity and occurrence are worse, higher detection means harder to detect. |
+| **RPN** | Risk Priority Number: `severity × occurrence × detection`. Derived, not stored; its maximum is `fmea_scale_max³`. |
+| **Risk percentage** | Normalized RPN: `RPN / fmea_scale_max³ × 100`, rounded half-up. Used to choose the heatmap band. |
+| **FMEA scale** | The project setting `fmea_scale_min` … `fmea_scale_max` (`1 <= min < max <= 20`, default 1–10) shared by O, S, and D. Changing it is refused when a stored score would fall outside the new range. |
+| **Criticality band** | One ordered row of the FMEA heatmap, with `min_percent`, a colour, and a label. The first band is 0%; each band extends to the next band's minimum. |
+| **FMEA heatmap** | The RPN/risk-percentage cells, legend, and tooltips coloured by the project's criticality bands. Colour is never the only signal. |
+| **Action columns** | The FMEA corrective/preventive action group: action, owner, due date, status, and promoted item. Each user can hide them without deleting or excluding the data. |
+| **Action promotion** | Turning an FMEA recommended action into a work package linked back to the failure mode. |
+| **Constraint** | A date restriction on an item, such as "start no earlier than". |
+| **Calendar** | The project's working week, weekend toggle, hours per day, days off, and holiday-pack choices. One calendar per project in 1.0. |
+| **Working day** | A day on which work can occur according to the calendar. Durations count these days. |
+| **Weekend** | The configured weekend days (default Saturday/Sunday). Weekends are non-working by default and become working when the weekend toggle is cleared. |
+| **Day off** | A user-defined non-working day: one-off date, annual month/day, Easter offset, nth weekday, or last weekday. Each has a required label and an enabled toggle. |
+| **Holiday pack** | Bundled national/federal holiday data for France, the UK, the US, Germany, Spain, Italy, or Switzerland. Packs are disabled by default; every included holiday can be disabled individually. |
+| **Easter offset** | A recurring rule counted from Western Easter Sunday, e.g. Good Friday = −2, Easter Monday = +1. |
+| **Rollup** | Aggregating child values into a summary task, by effort, duration, or equal weight. |
+| **Effort** | The amount of work in minutes, independent of the calendar span. |
+| **Duration** | The calendar span in working days. |
+| **Allocation** | The percentage of a member's time assigned to an item. |
+| **Leveling** | Resolving resource overallocation by moving work. Full allocation-based, cost-aware, multi-resource leveling is out of scope for 1.0; only the limited same-responsibility overlap policy ships. |
+
+## Architecture and collaboration
+
+| Term | Meaning |
+|---|---|
+| **Client-server** | The desktop client talks to a server over HTTP and WebSocket; the server owns accounts, storage, and rooms. |
+| **Core** | The pure Python package holding the document model, scheduling, derivation, validation, and formats. It has no UI or network dependencies. |
+| **CRDT** | Conflict-free Replicated Data Type. A data structure that merges concurrent edits deterministically without a central lock. |
+| **pycrdt** | The Python binding to Yrs, the Rust implementation of Yjs, used for the shared document. |
+| **Yjs / Yrs** | The CRDT library and its Rust core. Yjs defines the binary sync protocol DYP uses. |
+| **Document** | The shared CRDT state for one project: maps for items, units, members, dependencies, assignments, failure modes, comments, baselines, and optional module/plugin extensions. |
+| **Room** | The server-side object that hosts one document, its connected clients, and its persistence. Named after the project ID. |
+| **Awareness** | Ephemeral per-client state such as cursor, selection, and user identity. Never persisted. |
+| **Presence** | The user-facing view of awareness: who is connected and what they are editing. |
+| **YStore** | The append-only persistence layer for CRDT updates, backed by SQLite in DYP. |
+| **Snapshot** | A materialized, immutable view of the document at one revision, used to build screens and derived data. |
+| **Projection** | A derived view such as WBS, Gantt, PERT, RACI, or FMEA computed from the one document. |
+| **Diagram module** | A registered unit that declares a tab, reads a frozen snapshot, builds a graph/table/timeline, declares commands, and returns an edit plan. Built-ins and plugins use the same contract. |
+| **Diagram registry** | The startup registry of modules. It orders tabs, rejects duplicate IDs, and lets the shell build navigation without a static view list. |
+| **Diagram host** | The Qt container for one module: toolbar, graph/table/timeline canvas, inspector, and selection wiring. |
+| **Layout engine** | The component that turns a diagram's nodes and edges into geometry. DYP uses Graphviz with a deterministic layered fallback. |
+| **Graphviz** | The external graph-layout tool used by DYP. `dot -Tjson` returns geometry that Qt draws inside the project window; no Graphviz window or browser is shown. |
+| **DOT** | Graphviz's graph description language. DYP emits it deterministically, sorted by stable IDs. |
+| **Fallback layout** | The built-in deterministic layered renderer used when Graphviz is missing, times out, or returns invalid geometry. It degrades presentation, not data. |
+| **Plugin** | Optional, allowlisted client code that registers a new diagram module or enhances an existing one. Disabled by default; never executed by the server. |
+| **Plugin manifest** | `plugin.toml`: ID, name, version, API version, entry point, scope, and permissions. |
+| **Extension namespace** | A namespaced key under the project's top-level `extensions` map, owned by a module or plugin and opaque to core scheduling and RACI. |
+| **Derived value** | A value computed from stored data (dates, floats, RPN, normalized risk, criticality bands, WBS codes) and never persisted. |
+| **WebSocket** | The full-duplex connection carrying the Yjs binary protocol between client and room. |
+| **Ticket** | A short-lived, single-use credential exchanged for a WebSocket connection. |
+| **Access token** | A short-lived signed JWT used for REST calls. |
+| **Refresh token** | A long-lived opaque token used to obtain new access tokens; rotated on use. |
+| **Argon2id** | The password hashing function used for local accounts. |
+| **Role** | A project-level permission: owner, editor, or viewer. Server administrators are separate. |
+| **ACL** | Access control list. The rules mapping users and roles to allowed actions. |
+| **Blob store** | The abstraction for attachments, with filesystem, FTP, and S3 backends. |
+| **Content-addressed** | Files named by the hash of their content, which deduplicates and verifies them. |
+| **Content ID** | SHA-256 digest of a project's document and attachment descriptors, used to compare `.dyp` files without relying on SQLite byte layout. |
+| **WAL** | SQLite's write-ahead log mode, used for concurrent reads and durable writes. |
+| **Migration** | A versioned schema change applied at startup with a backup. |
+| **Tombstone** | A record marked deleted rather than removed, so concurrent edits converge. |
+| **LWW** | Last-writer-wins. The rule for scalar fields in the CRDT map. |
+| **Deterministic key** | A key built from stable IDs, such as `item_id:member_id`, so concurrent creates merge into one record. |
+| **MSPDI** | Microsoft Project Data Interchange, the XML format used for import and export. |
+| **MPXJ** | A Java library that reads native `.mpp` files; a possible optional bridge after 1.0. |
+| **Project file (.dyp)** | One SQLite database containing the manifest, document JSON, and attachments. It has no sidecars and needs no extraction. |
+| **Schema version** | The version of the document model, used to migrate or refuse files. |
+| **PyInstaller** | The tool that freezes the application into standalone executables. |
+| **onedir / onefile** | PyInstaller layouts: a folder with dependencies, or one self-extracting executable. DYP releases are onefile; onedir is development-only. |
+| **TUI** | Terminal user interface, built with Urwid for the server. |
+| **Headless** | Server mode with no TUI, suitable for systemd and containers. |
+| **SSH / tmux** | Remote terminal environments the TUI must remain usable in. |
+
+## Exporting
+
+| Term | Meaning |
+|---|---|
+| **Export service** | The client component that turns the active diagram or table into a PNG/JPEG/WEBP/PDF file or an XLSX workbook. Modules declare capabilities; the service owns the dialog and file writing. |
+| **Export scope** | Whether a table export uses the current filters, sorting, and visible columns, or the full table. Diagram exports always cover the full diagram extent. |
+| **Raster / vector** | A raster image is a pixel grid (PNG/JPEG/WEBP); a vector file stores drawing commands and scales without pixelation (PDF). |
+| **DPI** | Dots per inch. DYP scales a raster export by `DPI / 96`; the default is 150. |
+| **PDF** | Portable Document Format. DYP writes vector PDF with `QPdfWriter`; the output is not tagged PDF. |
+| **XLSX** | The Office Open XML spreadsheet format. DYP writes one workbook per table with typed cells, a frozen header, and an autofilter. |
+| **openpyxl** | The Python library used to write XLSX workbooks; client-only and not used by the server. |
+| **Formula injection** | A spreadsheet risk where text beginning `=`, `+`, `-`, or `@` is interpreted as a formula. DYP neutralizes such strings on export. |
+| **Tiled PDF** | A large diagram printed at 100% across multiple pages with a 10 mm overlap, instead of being scaled down to one page. |
+
+## See also
+
+- [Domain model](../specification/domain-model)
+- [Methodology links](../specification/methodology-links)
+- [Collaboration](../specification/collaboration)
+- [File formats](./file-formats)
+- [Exporting views](./exporting)

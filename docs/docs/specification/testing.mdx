@@ -1,0 +1,360 @@
+---
+title: Testing
+sidebar_position: 15
+description: Test levels, tooling, critical test areas, fixtures, CI gates, performance benchmarks, and the manual release checklist.
+---
+
+# Testing
+
+The test strategy follows risk. The pure core carries most of the tests because it
+holds the rules that are expensive to get wrong: scheduling, RACI derivation, CRDT
+mapping, and import parsing. Integration and UI tests cover wiring, and a manual
+checklist covers what automation cannot see.
+
+## Levels
+
+| Level | Scope | Tools | Runs |
+|---|---|---|---|
+| Unit | Core functions, invariants, mapping, parsers | `pytest`, `hypothesis` | Every commit |
+| Property | Convergence, schedule invariants, round-trips | `hypothesis` | Every commit |
+| Integration | API, auth, ACL, WebSocket, storage, backups | `pytest-asyncio`, `httpx`, `websockets` | Every commit |
+| UI | Models, commands, smoke start, scene construction | `pytest-qt` with `QT_QPA_PLATFORM=offscreen` | Every commit |
+| Packaging | Frozen binaries start and pass smoke tests | CI matrix scripts | Every release |
+| Performance | Schedule, snapshot, RACI, sync latency | Benchmark scripts | Nightly and release |
+| Manual | SSH/tmux, three OSes, offline, accessibility | Checklist | Every release |
+
+## Layout
+
+```text
+tests/
+  unit/
+    core/           # calendar, schedule, pert, derive, validation, importers, exporters
+    collab/         # document mapping, migrations, awareness payloads
+    storage/        # blob backends with in-memory fakes
+  integration/
+    api/            # REST, auth, ACL, errors
+    ws/             # tickets, sync, roles, close codes
+    server/         # startup, migrations, backup/restore, graceful shutdown
+  ui/
+    models/         # snapshot -> Qt model, sorting, filtering
+    commands/       # edit commands and undo
+    smoke/          # app start, tab switch, fixture project
+  performance/
+    bench_schedule.py
+    bench_snapshot.py
+    bench_raci.py
+  fixtures/
+    mspdi/          # golden and hostile files
+    projects/       # JSON and .dyp samples
+    screenshots/    # optional visual baselines
+```
+
+## Tooling and configuration
+
+- `pytest` with `pytest-asyncio` in auto mode; async fixtures create isolated temp data
+  directories.
+- `hypothesis` for convergence, schedule invariants, and round-trip properties; the
+  CI seed is printed on failure and reproducible.
+- `httpx.AsyncClient` with `ASGITransport` for REST tests; no real port needed.
+- A real uvicorn server on an ephemeral port for WebSocket tests, using a temporary
+  data directory and test users.
+- `pytest-qt` for UI; the suite must pass headless with `QT_QPA_PLATFORM=offscreen`.
+- `moto` for S3 and `pyftpdlib` for FTP in blob backend tests; the default suite uses
+  in-memory fakes and the real integrations run in a nightly job.
+- `time-machine` for deterministic dates and token expiry; IDs are generated through an
+  injectable UUIDv7 factory so tests can produce stable sequences.
+- `coverage.py` with branch coverage; `pytest-xdist` for wall-clock speed, except tests
+  that bind ports, which are grouped on one worker.
+
+## Critical areas
+
+### Core and scheduling
+
+- Calendar conversion across weekends, days off, holiday packs, and a non-Monday week
+  start.
+- Calendar rules: one-off date, annual date (including 29 February), Easter offset,
+  nth weekday, last weekday, and a fifth-weekday year with no occurrence; each enabled
+  toggle changes the effective working-day set exactly once.
+- Holiday packs: all seven packs parse, keys are unique and stable, labels are
+  non-empty, rules are valid, and pack disable/re-enable preserves `disabled_keys`.
+  Enabling a pack reschedules the Gantt; PERT durations and critical path are unchanged.
+- Calendar validation: no working weekday, overlapping working/weekend days, duplicate
+  rule, invalid Easter offset, unknown pack ID, and empty label are rejected with the
+  offender identified.
+- FS, SS, FF, and SF with positive, zero, and negative lag; verify both dates and
+  floats.
+- Constraints: SNET, MSO, FNET, FNLT, MFO; conflicts produce diagnostics, not silent
+  movement.
+- Critical path with ties, multiple critical paths, and a milestone on the path.
+- PERT: expected value, standard deviation, rounding when applied, zero-variance
+  behaviour, duration float/critical path, and probability for a target duration.
+  A PERT call must not read a calendar or produce a date; pass a calendar double that
+  raises if touched.
+- PERT/Gantt consistency: with `duration_source=pert`, an O/M/P change updates the PERT
+  expected duration and logical critical path first, then moves the Gantt bar,
+  successors, dates, and schedule float; with `manual`, dates do not move and the PERT
+  banner is reported; no PERT dates are stored or displayed.
+- PERT notation: AON and AOA produce the same activity set, durations, duration float,
+  and logical critical path; AOA event numbering and dummy arrows are deterministic;
+  AOA is refused with an explanation when a non-FS dependency or nonzero lag exists;
+  changing `pert_notation` redraws without writing scheduling data.
+
+### Diagram platform and plugins
+
+- Registry: duplicate IDs are rejected; tabs follow descriptor order/title/ID; a module
+  registered at runtime appears without a shell change; unknown IDs do not break startup.
+- Module contract: a test module reads WBS items and OBS members through `DiagramQuery`,
+  builds a graph/table, creates a record through a command, and sees it after reload and
+  `.dyp` round-trip.
+- Editing: an invalid command or out-of-scope edit plan is rejected before mutation;
+  a valid plan applies in one transaction and produces one undo entry.
+- Graphviz: deterministic DOT for the same model; `dot -Tjson` geometry is parsed,
+  y-inverted, and rendered into a `QGraphicsScene`; no external window or web view.
+- Layout failure: missing executable, non-zero exit, timeout, malformed JSON, and graph
+  above `max_nodes` fall back to the layered renderer with a banner; no document write.
+- Staleness: a layout result for revision R is discarded after revision R+1; a cached
+  graph reuses geometry only when the graph hash and engine version match.
+- Plugins: disabled by default; allowlist enforcement; wrong API version, missing
+  manifest, import exception, and callback exception are isolated; plugins never load
+  in server/headless tests.
+- Extensions: unknown namespace round-trips through CRDT merge, JSON, `.dyp`, and
+  reopen; a missing plugin leaves records intact; MSPDI/CSV omit them and report it.
+- Selection: selecting an item in any module publishes one `(kind, id)` and highlights
+  the same entity in every module that understands it.
+- Overlap detection: R only (A/C/I ignored), derived and explicit R both count,
+  `allocation_pct` does not suppress a conflict, a single shared working day counts,
+  milestones and summaries are excluded, and ordering is deterministic.
+- Prevent: stable priority order, multiple R holders, no dependency rows created,
+  hard-constraint unresolved case, and recomputed finish/float/critical path.
+- Ask and warn: `ask` returns the prompt flag without moving dates; `warn` leaves every
+  date unchanged.
+- Rollups by effort, duration, and equal weighting.
+- Property: for every dependency, the successor satisfies its type and lag bound after
+  scheduling.
+
+### View and table export
+
+- Formats: every built-in module exports PNG, JPEG, WEBP, and PDF; table modules also
+  export XLSX. A custom module with a narrower `ExportSpec` disables only the missing
+  formats with a reason.
+- Scope: diagram exports contain the full extent, not the viewport; table Current view
+  respects filters/sort/visible columns; Full table includes hidden FMEA action columns.
+- Images: dimensions follow DPI, PNG preserves alpha, JPEG/WEBP flatten onto the chosen
+  background, and the 100-megapixel/20,000-pixel caps refuse oversized requests.
+- PDF: starts with `%PDF`, pages match the chosen size/orientation, fit/tile layouts
+  produce the expected page count, and table headers repeat.
+- XLSX: the workbook opens with `openpyxl`, has one worksheet, typed dates/numbers,
+  frozen header, autofilter, width limits, and FMEA heatmap fills. Values are stored,
+  not formulas.
+- Formula injection: cells beginning with `=`, `+`, `-`, or `@` are neutralized; no
+  hyperlinks or external links are created.
+- Failure and cancellation: unsupported format, missing Qt image plugin, unwritable
+  destination, renderer exception, and cancel leave no partial file and never mutate
+  the document.
+- Permissions: owner/editor get the action; viewer gets it disabled; read-only local
+  mode follows the local read capability.
+- Performance: a 10,000-row XLSX export and a 2,000-node PNG stay within their budgets
+  and do not block the UI.
+
+### Derivation
+
+- RACI: manager-derived A, explicit overrides, inherited unit, no-A warning, multiple-A
+  conflict, deterministic ordering.
+- WBS codes after insert, delete, and reparent.
+- FMEA RPN, normalized percentage, and band boundaries on the default 1–10 scale and a
+  1–5 scale; shared scale rejection when a stored score is out of range; no clamping.
+- Criticality bands: 0% first, strictly increasing, 1–8 bands, non-empty labels, no gaps, default colours,
+  add/remove/change, and stable band choice at exact boundaries.
+- Action promotion idempotency; hidden action columns do not affect stored/exported data.
+- Integrity findings for orphans, cycles, and summary dependencies.
+
+### Collaboration
+
+- Randomized concurrent operations from three clients converge to identical serialized
+  state.
+- Offline edits merge without loss; reconnect sends only missing updates.
+- Concurrent creation of the same assignment or dependency yields one row.
+- Delete versus edit, move versus delete, and reparent cycles surface as documented.
+- Viewer frames are dropped; role changes apply on the next message.
+- Awareness is never persisted and expires.
+- Compaction preserves state; snapshot plus tail replay equals pre-compaction state.
+
+### Server and security
+
+- Login, refresh rotation, reuse detection, logout, and lockout.
+- Authorization matrix across anonymous, viewer, editor, owner, and admin for every
+  endpoint and WebSocket action.
+- Ticket expiry, single use, wrong user, wrong project, and reuse.
+- Error envelope shape, request ID propagation, and no stack traces in responses.
+- Backup and restore with checksums; restore bumps `restore_id`.
+- Graceful shutdown flushes rooms and exits 0 within the timeout.
+- Import hardening: XXE, billion laughs, malformed SQLite, wrong application ID,
+  oversized BLOBs, hash mismatches, orphan attachments, wrong declared type.
+
+### Import and export
+
+- Golden MSPDI files from MS Project and ProjectLibre: hierarchy, kinds, durations,
+  all four dependency types, lags, constraints, calendars, resources, assignments.
+- Warning and unsupported counts are asserted exactly.
+- Round-trip MSPDI preserves the documented subset and loses only what is documented.
+- JSON and `.dyp` round-trip is lossless for the model and attachments.
+- A `.dyp` export is one SQLite file with no `-wal`, `-shm`, or `-journal` siblings;
+  import from a copied file reproduces the same `content_id` and attachment bytes.
+- Container checks reject wrong application ID, corrupt pages, missing/orphan
+  attachments, manifest-count mismatches, and truncated files.
+
+### Client
+
+- Snapshot to Qt model mapping, stable sort, filter proxies, and selection restoration.
+- Edit commands validate before mutation and create undo records.
+- Gantt scene item count matches visible rows; critical styling is applied.
+- Overlap dialog appears only for `ask` with conflicts; both checkboxes are independent;
+  project persistence writes the shared setting, future-project persistence writes the
+  client default, and viewer apply is disabled.
+- Warn marker is present on both bars, has a non-colour label and tooltip, and a
+  prevented bar carries the sequence badge.
+- RACI cell cycling creates and removes manual overrides.
+- FMEA scale editor blocks an out-of-range change and lists offenders; threshold editor
+  previews and persists bands; heatmap cells and legend use the configured colours and
+  an accessible label; `Show actions` hides only the current user's columns and
+  survives relaunch.
+- Smoke test opens a fixture and switches every tab.
+- Crash dialog and offline banner behaviour with a fake API.
+
+## Performance tests
+
+| Benchmark | Fixture | Target |
+|---|---|---|
+| Full schedule | 10,000 items, 15,000 dependencies | under 1.0 s |
+| Overlap detection + prevent | 10,000 work packages, 500 members, dense overlaps | under 1.0 s |
+| Snapshot build | 10,000 items | under 1.5 s |
+| RACI derivation | 2,000 work packages, 200 members | under 200 ms |
+| Graphviz layout | 2,000 nodes, 4,000 edges | under 2.0 s |
+| Layered fallback | 2,000 nodes, 4,000 edges | under 500 ms |
+| PNG export | 2,000-node diagram at 150 DPI | under 3.0 s, under 100 MP |
+| XLSX export | 10,000-row table | under 5.0 s |
+| Initial document load | 10,000 items | under 2.0 s |
+| Update round-trip on LAN | Two clients, small edit | p95 under 200 ms |
+| Compaction | 50 MB ystore | under 5 s |
+
+Benchmarks run on a fixed CI runner, store results as artifacts, and fail on a
+regression above 20 % against the rolling median. They are not part of the per-commit
+gate except for the core schedule microbenchmark.
+
+## CI pipeline
+
+```mermaid
+flowchart LR
+  LINT["Lint + typecheck"] --> UNIT["Unit + property"]
+  UNIT --> INT["Integration (API, WS, storage)"]
+  INT --> UI["UI offscreen"]
+  UI --> DOCS["Docs build"]
+  DOCS --> COV{"Coverage gates"}
+  COV -->|"pass"| PKG["Packaging matrix"]
+  COV -->|"fail"| FAIL["Fail"]
+  PKG --> SMOKE["Frozen smoke tests"]
+  SMOKE --> RELEASE["Release"]
+```
+
+- Lint: `ruff check` and `ruff format --check`.
+- Types: `mypy` on `src/dyp` with strict settings for the core and protocol packages.
+- Architecture: `import-linter` enforces the dependency rules from
+  [Architecture](./architecture).
+- Docs: `npm run build` in `docs/`; broken links fail. An optional job extracts
+  PlantUML blocks and runs `plantuml -checkonly` when a local jar is available; the
+  build itself does not validate PlantUML syntax.
+- Packaging jobs build the artefacts and run the smoke tests from
+  [Packaging](./packaging).
+
+## Coverage gates
+
+| Package | Minimum |
+|---|---|
+| `dyp.core` | 85 % branch |
+| `dyp.diagrams` | 85 % |
+| `dyp.layout` | 80 % (the subprocess adapter is covered with a fake `dot`) |
+| `dyp.plugins` | 80 % |
+| `dyp.collab` and `dyp.protocol` | 80 % |
+| `dyp.server` | 75 % |
+| `dyp.storage` | 75 % |
+| `dyp.client` | 60 % (UI rendering is covered by smoke and manual tests) |
+| `dyp.client.export` | 80 % (image/PDF/workbook writers and error paths) |
+| Overall | 75 % |
+
+Coverage is a floor, not a goal: a change that adds untested branching in the scheduler
+is rejected even if the total stays above the gate.
+
+## Fixtures and factories
+
+- `project_factory(items=..., members=..., units=...)` builds a valid document in
+  memory with deterministic IDs.
+- `crdt_pair()` and `crdt_cluster(n)` provide connected in-process documents for
+  convergence tests.
+- `server_client()` starts the app against a temp data directory with an admin, an
+  owner, an editor, and a viewer.
+- `blob_store()` returns an in-memory backend; the S3 and FTP variants are parametrized.
+- Import fixtures are stored as files, not generated, so real exporter quirks are
+  captured.
+- Fixtures contain no real credentials or personal data.
+
+## Flaky tests
+
+- A test that fails intermittently is quarantined within one business day, with an
+  issue and an owner.
+- Retries mask races; the default suite allows at most one retry only for tests marked
+  `network` and never for core or convergence tests.
+- Timing assertions use tolerances and fake clocks, not sleeps, wherever possible.
+- WebSocket tests wait for protocol events, not fixed delays.
+
+## Manual release checklist
+
+- [ ] Install each artefact from its archive on a clean machine: Windows, macOS,
+      Linux.
+- [ ] Start the server over SSH in `tmux` with `TERM=xterm-256color`; check resize,
+      80×24 layout, 16-color fallback, `Ctrl-C`, and clean terminal restore.
+- [ ] Run the TUI over a slow connection and confirm no key loss or screen corruption.
+- [ ] Create a project, add items, dependencies, members, units, RACI overrides, and an
+      FMEA row; verify all six views and the link map.
+- Export each view as PNG, JPEG, WEBP, and PDF; open the files in a standard viewer.
+  Export RACI and FMEA as XLSX; reopen them in Excel and LibreOffice, check typed
+  values, frozen header, autofilter, heatmap fills, and that a cell beginning `=` is
+  literal text. Cancel a large export and confirm no partial file remains.
+- [ ] Verify Graphviz layout inside the Qt window on each packaged client, including
+      WBS/OBS charts and both PERT notations; remove or rename `dot` and confirm the
+      layered fallback banner.
+- [ ] Add a test module or allowlisted plugin, confirm its tab appears without a shell
+      change, edit and reload it, and confirm a missing plugin preserves its extension
+      namespace. Confirm plugins never load in the server or headless mode.
+- [ ] Create a same-responsible-person overlap; check `warn` markers and tooltip, then
+      `prevent` sequencing, badges, no new arrows, and the unresolved-constraint case.
+- [ ] Check both dialog defaults: project persists for a second collaborator, future
+      projects inherit the user default, and resetting to `ask` prompts again.
+- [ ] Collaborate with two clients: presence, comments, offline edit, reconnect,
+      viewer read-only.
+- [ ] Import a real MSPDI file from MS Project and one from ProjectLibre; review the
+      report.
+- [ ] Back up, restore, and verify project data and attachments.
+- [ ] Check dark mode, high-DPI scaling, keyboard-only navigation, and screen-reader
+      labels on the main views.
+- [ ] Confirm logs contain no secrets and errors show request IDs.
+- [ ] Confirm the docs build and the version numbers in the app, server, and docs
+      match.
+
+## Definition of done
+
+A change is done when:
+
+- tests at the appropriate levels pass and cover the new behaviour,
+- lint, typecheck, import rules, and docs build pass,
+- user-facing docs are updated when behaviour, commands, formats, or configuration
+  change,
+- performance targets still hold for affected paths,
+- security review is done for authentication, authorization, file parsing, or storage
+  changes,
+- packaging smoke tests pass when dependencies or entry points change.
+
+## Related requirements
+
+- Acceptance criteria in [Requirements](./requirements)
+- Security testing details in [Security](./security)
+- Packaging smoke tests in [Packaging](./packaging)

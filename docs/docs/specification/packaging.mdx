@@ -1,0 +1,290 @@
+---
+title: Packaging and distribution
+sidebar_position: 12
+description: PyInstaller artefacts, platform matrix, build pipeline, smoke tests, signing, and known packaging pitfalls.
+---
+
+# Packaging and distribution
+
+DYP ships as three PyInstaller **onefile** executables per platform: a full binary with
+both roles, a GUI-only client, and a server-only binary. Each release asset is one
+file; there is no companion directory. Builds are produced on each target OS; there
+is no cross-compilation.
+
+## Artefacts
+
+| Artefact | Contains | Console | Typical use |
+|---|---|---|---|
+| `dyp` | GUI client + server | Yes (needed for server mode) | One download for everything |
+| `dyp-client` | GUI client + embedded server | No on Windows | Team members |
+| `dyp-server` | Server, TUI, CLI | Yes | Servers and administrators |
+
+Platforms:
+
+| Platform | Architecture | Runner |
+|---|---|---|
+| Windows | x64 | `windows-latest` |
+| macOS | arm64 | `macos-14` |
+| macOS | x64 | `macos-13` |
+| Linux | x64 (glibc 2.35 baseline) | `ubuntu-22.04` |
+| Linux | arm64 | `ubuntu-24.04-arm` |
+
+Python target is 3.11–3.13. The application version comes from `pyproject.toml`;
+resolved dependencies are locked in `uv.lock`. The application reports its version
+through `dyp --version`.
+
+Distribution names are deterministic:
+
+```text
+dyp-1.0.0-windows-x64.exe
+dyp-client-1.0.0-windows-x64.exe
+dyp-server-1.0.0-linux-x64
+dyp-server-1.0.0-macos-arm64
+SHA256SUMS
+```
+
+The release asset is the executable itself. A distribution zip/tar is allowed only as
+an outer download wrapper and must contain exactly that one executable plus the
+checksum; it is not an onedir bundle.
+
+## Entry point dispatch
+
+One executable decides its role from the first argument, so the full binary behaves
+like the split binaries:
+
+```python
+# src/dyp/__main__.py
+import sys
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "server":
+        from dyp.server.cli import main as server_main
+        return server_main(argv[1:])
+    from dyp.client.app import main as client_main
+    return client_main(argv)
+```
+
+- `dyp` with no arguments opens the GUI.
+- `dyp server serve` runs the server in the same process model as `dyp-server serve`.
+- `dyp-client` always opens the GUI and accepts only client options (`--config`,
+  `--offline`, `--project`).
+- `dyp-server` accepts only server commands; passing a GUI flag is an error with exit
+  code 2.
+- Frozen builds call `multiprocessing.freeze_support()` before dispatch.
+
+## PyInstaller configuration
+
+`packaging/dyp.spec`, `dyp-client.spec`, and `dyp-server.spec` share a common module
+for collections and exclusions.
+
+```python
+# Common settings (abridged)
+datas = [
+    ("src/dyp/resources", "dyp/resources"),
+    # Client and full builds only; the server spec removes this entry.
+    ("vendor/graphviz/<platform>", "graphviz"),
+]
+hiddenimports = [
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan.on",
+    "sqlalchemy.dialects.sqlite",
+    "anyio._backends._asyncio",
+    "pycrdt",
+    "pycrdt_websocket",
+    "openpyxl",
+    "et_xmlfile",
+]
+excludes = [
+    "tkinter", "unittest", "pydoc", "doctest",
+    "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
+    "PySide6.Qt3DCore", "PySide6.QtCharts", "PySide6.QtQuick",
+    "PySide6.QtQml", "PySide6.QtMultimedia", "PySide6.QtPdf",
+]
+```
+
+Rules:
+
+- Build **onefile** for every release. The spec files set `onefile=True`; an onedir
+  build is a developer-only convenience for faster iteration. Onefile extracts to a
+  temporary directory at every launch, starts slower, and triggers more antivirus
+  false positives, so signing and startup tests are mandatory.
+- The client bundle collects Qt platform plugins (`platforms`, `styles`, `imageformats`,
+  `iconengines`) and translations for the languages shipped. It does not bundle
+  QtWebEngine. Graph tabs use native Qt graphics items; no web view is shipped.
+- `imageformats` must include the PNG, JPEG, and WEBP plugins; PDF output uses
+  `QPdfWriter`, not a Qt PDF module. The export smoke test writes all four image/PDF
+  formats and fails if a writer is unavailable. `openpyxl` and `et_xmlfile` are
+  client-only dependencies for `.xlsx`; the server spec excludes them.
+- The client and full bundles include a minimal Graphviz runtime: the `dot`
+  executable, its required plugin libraries, and `config6`. The build copies the
+  per-platform runtime from `vendor/graphviz/<platform>`; the client resolves it before
+  `PATH`. Graphviz is licensed under EPL-1.0, so every client artefact includes
+  `THIRD_PARTY_NOTICES` with the version, license text, and source URL.
+- The server bundle excludes all Qt packages **and Graphviz**. It includes `urwid`,
+  `uvicorn`, `websockets`, SQLAlchemy, Alembic, and the storage extras that are enabled
+  at build time (S3 client is included in official builds). The server never lays out a
+  diagram and never loads a plugin.
+- Plugins are not bundled. `plugins.enabled` defaults to false, no plugin directory is
+  shipped, and a frozen client cannot discover a plugin from a project file.
+- `pycrdt` ships native extensions; verify their presence after freezing by importing
+  and creating a document in the smoke test.
+- `lxml` is included for hardened MSPDI parsing; its `etree` C module must be present.
+- Do not use UPX. Compression saves space but increases false positives and breaks
+  some native libraries.
+- The Windows GUI build uses `console=False`; the full and server builds use
+  `console=True`. A windowed build must still write logs to a file.
+
+Build commands (run on the target OS, from a clean checkout):
+
+```bash
+uv sync --frozen
+uv run pytest -q
+uv run pyinstaller packaging/dyp.spec --noconfirm --clean
+uv run pyinstaller packaging/dyp-client.spec --noconfirm --clean
+uv run pyinstaller packaging/dyp-server.spec --noconfirm --clean
+```
+
+Version resolution:
+
+```python
+from importlib.metadata import version, PackageNotFoundError
+
+try:
+    __version__ = version("dyp")
+except PackageNotFoundError:       # frozen build without metadata
+    __version__ = "0.0.0+unknown"
+```
+
+The release pipeline injects the real version into the bundle metadata and into the
+Windows version resource and macOS `Info.plist`.
+
+## Build pipeline
+
+```mermaid
+flowchart LR
+  TAG["Tag v*"] --> LINT["Lint, typecheck, unit tests"]
+  LINT --> MATRIX{"Build matrix"}
+  MATRIX --> WIN["Windows x64"]
+  MATRIX --> MACA["macOS arm64"]
+  MATRIX --> MACX["macOS x64"]
+  MATRIX --> LIN["Linux x64"]
+  MATRIX --> ARM["Linux arm64"]
+  WIN --> SMOKE1["Smoke tests"]
+  MACA --> SMOKE2["Smoke tests"]
+  MACX --> SMOKE2
+  LIN --> SMOKE3["Smoke tests"]
+  ARM --> SMOKE3
+  SMOKE1 --> SIGN["Sign / notarize"]
+  SMOKE2 --> SIGN
+  SMOKE3 --> PUB["Checksums, release assets"]
+  SIGN --> PUB
+```
+
+Each matrix job:
+
+1. Checks out the tag, installs `uv`, and syncs the locked environment.
+2. Runs unit and integration tests on that OS.
+3. Builds the three artefacts.
+4. Runs smoke tests (below).
+5. Signs where applicable and uploads artefacts.
+6. A final job collects artefacts, writes `SHA256SUMS`, and creates the release.
+
+## Smoke tests
+
+| Test | Command | Pass condition |
+|---|---|---|
+| Version | `dyp --version` / `dyp-server --version` | Prints the release version, exit 0 |
+| Help | `dyp-server --help` | Contains `serve`, `backup`, `doctor` |
+| Diagnostics | `dyp-server doctor --json` | Valid JSON, no failed checks (warnings allowed) |
+| Server start | `dyp-server serve --no-tui --port 0` with a temp data dir | `/healthz` returns 200, then SIGTERM exits 0 |
+| Client start | `QT_QPA_PLATFORM=offscreen dyp-client --smoke-test` | Opens, loads a fixture project, exits 0 |
+| Diagram layout | `QT_QPA_PLATFORM=offscreen dyp-client --smoke-test-layout` | Runs Graphviz through the packaged runtime, renders a fixture graph in a `QGraphicsScene`, and exits 0; reports a warning if the fallback was used |
+| View export | `QT_QPA_PLATFORM=offscreen dyp-client --smoke-test-export` | Writes PNG, JPEG, WEBP, PDF, and XLSX fixtures to a temp dir, reopens them, and exits 0; fails if an image format or `openpyxl` is missing |
+| Embedded mode | `dyp --smoke-test` | Starts embedded server, opens fixture, exits 0 |
+| Import | `dyp-server project import fixture.xml --json` | Report has items and no errors |
+| TUI start | `dyp-server --smoke-test-tui` | Renders one frame offscreen and exits 0 |
+
+`--smoke-test` flags exist only to make CI deterministic; they are documented as
+internal.
+
+## Signing and notarization
+
+| Platform | Step | Notes |
+|---|---|---|
+| Windows | Authenticode sign `dyp.exe`, `dyp-client.exe`, `dyp-server.exe` | Certificate from the release environment; timestamp the signature |
+| macOS | `codesign --deep --options runtime` on each `.app`/binary | Hardened runtime; sign embedded native libraries |
+| macOS | `xcrun notarytool submit` and `stapler` | Required for Gatekeeper on downloaded builds |
+| Linux | None | Publish `SHA256SUMS`; distribution packages are out of scope for 1.0 |
+
+Unsigned builds run with warnings (Windows SmartScreen, macOS Gatekeeper). Release
+notes state this explicitly rather than telling users to bypass protections.
+
+## Size and startup expectations
+
+| Artefact | Approximate size (compressed) | Cold start |
+|---|---|---|
+| `dyp-client` onefile | 90–160 MB | 5–15 s |
+| `dyp-server` onefile | 40–60 MB | 3–8 s |
+| `dyp` full onefile | 100–180 MB | 5–15 s |
+| Development onedir (optional) | 150–260 MB | 1–3 s |
+
+PySide6 dominates the client size; the bundled Graphviz runtime adds roughly 30–60 MB
+depending on platform, and `openpyxl` plus the Qt image plugins add a few megabytes.
+Excluding QtWebEngine, QtQml, and unused modules is what keeps the bundle in this
+range. Size is a release metric; a regression above 20 % is investigated.
+
+## Known pitfalls
+
+- **No cross-compilation.** Build Windows artefacts on Windows, macOS on macOS, and
+  each Linux architecture on a matching runner.
+- **glibc baseline.** Linux x64 builds target Ubuntu 22.04 (glibc 2.35). Building on a
+  newer distribution raises the minimum glibc for users.
+- **Qt plugin discovery.** A frozen client that cannot find `platforms/libqcocoa.dylib`
+  or `qwindows.dll` shows "could not load the Qt platform plugin". The spec must
+  collect plugins explicitly and the smoke test must run on a clean machine.
+- **Image-format plugins.** PNG, JPEG, and WEBP are separate Qt plugins. A bundle can
+  start and still fail an export with "unsupported image format"; the export smoke test
+  must write each format, not only create widgets. WEBP is the most commonly omitted.
+- **Workbook dependency.** `openpyxl` is pure Python but depends on `et_xmlfile`; both
+  must be importable in the frozen client. Do not add them to the server spec.
+- **Native extensions.** `pycrdt`, `lxml`, and `pydantic-core` include compiled
+  modules. Test the frozen import path, not just the source environment.
+- **Graphviz runtime discovery.** A copied `dot` without its plugin libraries or
+  `config6` starts and then fails on the first layout. Bundle the complete runtime
+  directory, set `GVBINDIR`/the executable path from the frozen layout, and exercise a
+  real layout in the smoke test. `doctor` must report the resolved executable and
+  version.
+- **Graphviz licensing.** EPL-1.0 is compatible with distribution, but the notices and
+  source URL must ship with the binary. Do not silently rely on a system Graphviz for
+  official client builds.
+- **Plugins in frozen builds.** Never add `plugins.dir` to the bundle. Plugin code is
+  user-installed and trusted client code; a project file must not cause discovery.
+- **Antivirus false positives.** Onefile extraction and UPX increase them. Sign every
+  onefile release, test on a clean Windows VM, and publish checksums.
+- **macOS quarantine.** Notarization is the fix; documentation must not suggest
+  `xattr -d com.apple.quarantine` as a normal step.
+- **Long paths on Windows.** Deep temporary extraction paths in onefile builds can
+  exceed the legacy path limit; test with a long user profile path and document the
+  workaround.
+- **Console windows.** A `console=True` GUI build flashes a terminal on Windows; a
+  `console=False` server build loses stdout. That is why the split artefacts exist.
+- **Data and config paths.** Frozen apps must use `platformdirs`, not paths relative
+  to the executable, or data lands in the installation directory.
+- **No auto-update in 1.0.** Users download a new build; the app reports its version
+  and the server advertises a minimum client version.
+
+## Release checklist
+
+- [ ] Version bumped in `pyproject.toml`; changelog updated.
+- [ ] `uv.lock` committed; dependency audit reviewed.
+- [ ] Tests, lint, typecheck, and docs build pass.
+- [ ] All five platform artefacts built from the tag.
+- [ ] Graphviz runtime, `config6`, and `THIRD_PARTY_NOTICES` present in client/full
+      artefacts; absent from server artefacts.
+- [ ] Smoke tests pass on each artefact, including the diagram-layout and view-export
+      smoke tests.
+- [ ] Windows binaries signed; macOS binaries signed and notarized.
+- [ ] `SHA256SUMS` published.
+- [ ] Install/upgrade notes mention migrations and backup advice.
+- [ ] Minimum client version set on the server if the API changed.

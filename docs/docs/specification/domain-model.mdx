@@ -1,0 +1,481 @@
+---
+title: Domain model
+sidebar_position: 4
+description: Entities, relationships, invariants, value conventions, and CRDT representation of a DYP project.
+---
+
+# Domain model
+
+A DYP project is a graph of identified elements. Trees are represented by parent
+pointers; matrices and networks are derived. This page defines the entities, the
+rules that must always hold, and how the model maps onto a CRDT document.
+
+## Entity diagram
+
+```plantuml
+@startuml
+hide circle
+skinparam classAttributeIconSize 0
+skinparam linetype ortho
+
+class Project {
+  id : string
+  name : string
+  description : string
+  currency : string
+  timezone : string
+  schema_version : int
+  created_at : timestamp
+  updated_at : timestamp
+  created_by : string
+  settings : ProjectSettings
+}
+
+class ProjectSettings {
+  duration_source : DurationSource
+  rollup_weight : RollupWeight
+  resource_overlap_policy : ResourceOverlapPolicy
+  pert_notation : PertNotation
+  fmea_scale_min : int
+  fmea_scale_max : int
+  fmea_thresholds : list of CriticalityBand
+}
+
+class CriticalityBand {
+  min_percent : int
+  color : CriticalityColor
+  label : string
+}
+
+class Calendar {
+  id : string
+  name : string
+  working_days : list of int
+  weekend_days : list of int
+  weekends_are_days_off : boolean
+  hours_per_day : number
+  days_off : list of DayOff
+  holiday_packs : list of HolidayPackState
+}
+
+class DayOff {
+  id : string
+  label : string
+  kind : DayOffKind
+  enabled : boolean
+  date : date
+  month : int
+  day : int
+  offset_days : int
+  weekday : int
+  ordinal : int
+}
+
+class HolidayPackState {
+  pack_id : string
+  enabled : boolean
+  disabled_keys : list of string
+}
+
+class WorkItem {
+  id : string
+  parent_id : string
+  kind : ItemKind
+  name : string
+  description : string
+  deliverable : string
+  acceptance_notes : string
+  org_unit_id : string
+  status : Status
+  priority : Priority
+  effort_minutes : int
+  cost_minor : int
+  percent_complete : int
+  position : int
+  duration_working_days : int
+  constraint_type : ConstraintType
+  constraint_date : date
+  estimate_optimistic_minutes : int
+  estimate_likely_minutes : int
+  estimate_pessimistic_minutes : int
+  actual_start : date
+  actual_finish : date
+  deleted : boolean
+}
+
+class OrgUnit {
+  id : string
+  parent_id : string
+  name : string
+  code : string
+  manager_id : string
+  description : string
+}
+
+class Member {
+  id : string
+  display_name : string
+  email : string
+  role_title : string
+  org_unit_id : string
+  active : boolean
+}
+
+class Assignment {
+  key : string
+  item_id : string
+  member_id : string
+  role : RaciRole
+  allocation_pct : int
+  source : AssignmentSource
+  updated_by : string
+}
+
+class Dependency {
+  key : string
+  predecessor_id : string
+  successor_id : string
+  type : DependencyType
+  lag_working_days : int
+}
+
+class FailureMode {
+  id : string
+  item_id : string
+  name : string
+  effect : string
+  cause : string
+  controls : string
+  severity : int
+  occurrence : int
+  detection : int
+  action : string
+  action_owner_id : string
+  due_date : date
+  promoted_item_id : string
+  status : FailureModeStatus
+}
+
+class CommentThread {
+  id : string
+  anchor_item_id : string
+  resolved : boolean
+  created_by : string
+  created_at : timestamp
+}
+
+class Baseline {
+  id : string
+  name : string
+  captured_at : timestamp
+  created_by : string
+}
+
+class BaselineEntry {
+  item_id : string
+  start : date
+  finish : date
+  duration_working_days : int
+  effort_minutes : int
+  cost_minor : int
+}
+
+enum ItemKind {
+  project
+  summary
+  work_package
+  milestone
+}
+
+enum ConstraintType {
+  ASAP
+  MSO
+  MFO
+  SNET
+  FNET
+  FNLT
+}
+
+enum RaciRole {
+  R
+  A
+  C
+  I
+}
+
+enum DependencyType {
+  FS
+  SS
+  FF
+  SF
+}
+
+enum AssignmentSource {
+  explicit
+  imported
+}
+
+enum Status {
+  not_started
+  in_progress
+  blocked
+  done
+  cancelled
+}
+
+enum Priority {
+  low
+  medium
+  high
+  critical
+}
+
+enum FailureModeStatus {
+  open
+  mitigating
+  resolved
+  accepted
+}
+
+enum DurationSource {
+  manual
+  pert
+}
+
+enum RollupWeight {
+  effort
+  duration
+  equal
+}
+
+enum ResourceOverlapPolicy {
+  ask
+  prevent
+  warn
+}
+
+enum PertNotation {
+  aon
+  aoa
+}
+
+enum CriticalityColor {
+  green
+  yellow
+  orange
+  red
+}
+
+enum DayOffKind {
+  date
+  annual_date
+  easter_offset
+  nth_weekday
+  last_weekday
+}
+
+Project "1" *-- "1" ProjectSettings
+Project "1" o-- "1" Calendar
+Calendar "1" o-- "*" DayOff
+Calendar "1" o-- "*" HolidayPackState
+Project "1" *-- "*" WorkItem
+Project "1" *-- "*" OrgUnit
+Project "1" *-- "*" Member
+Project "1" *-- "*" Dependency
+Project "1" *-- "*" Assignment
+Project "1" *-- "*" FailureMode
+Project "1" *-- "*" CommentThread
+Project "1" *-- "*" Baseline
+Baseline "1" *-- "*" BaselineEntry
+
+WorkItem "0..1" --> "0..1" WorkItem : parent
+WorkItem "0..1" --> "0..1" OrgUnit : owner
+OrgUnit "0..1" --> "0..1" OrgUnit : parent
+OrgUnit "0..1" --> "0..1" Member : manager
+WorkItem "1" --> "*" Assignment
+Member "1" --> "*" Assignment
+WorkItem "1" --> "*" FailureMode
+WorkItem "1" --> "*" Dependency : predecessor
+WorkItem "1" --> "*" Dependency : successor
+WorkItem "1" --> "*" CommentThread
+WorkItem "1" --> "*" BaselineEntry
+@enduml
+```
+
+## Entity responsibilities
+
+| Entity | Responsibility | Notes |
+|---|---|---|
+| `Project` | Root metadata, currency, timezone, schema version | One document per project |
+| `ProjectSettings` | Active duration source, rollup weighting, responsibility-overlap policy, PERT notation, FMEA scale, and criticality bands | Stored with the project so every collaborator schedules, draws, and scores from the same choices; `pert_notation` affects presentation only, while the FMEA scale and bands affect scoring and colouring but never stored scores |
+| `Calendar` | Working week, weekend toggle, hours per day, days off, holiday-pack choices | One project calendar in 1.0; per-task calendars later. Effective non-working days are derived from the weekly pattern plus enabled day-off rules; PERT never reads the calendar |
+| `WorkItem` | WBS node and schedulable activity | The single `project` root anchors the tree; summaries aggregate, work packages are leaves, milestones have zero duration |
+| `OrgUnit` | OBS node | Manager and members drive RACI derivation |
+| `Member` | Person who can be assigned or manage a unit | Distinct from a server `User`; a member may exist without an account |
+| `Assignment` | Explicit R/A/C/I relation between a work package and a member | Derived RACI is computed, not stored. Stored rows are `explicit` or `imported`; a row that overrides a derived role is shown as `manual_override` by comparing the two |
+| `Dependency` | Schedule edge between two work items | Same edges feed Gantt and PERT |
+| `FailureMode` | FMEA row attached to a work item | Scores use the project-wide O/S/D scale; RPN, normalized percent, and criticality band are derived; action may be promoted to a work item |
+| `CommentThread` | Anchored discussion | Messages are append-only entries in the thread |
+| `Baseline` | Named snapshot of planned values | Captured explicitly; immutable |
+| `BaselineEntry` | Frozen planned values per item | Written with its baseline; never edited by progress |
+| Extension namespace | Namespaced records owned by a diagram module or plugin | Stored under the project `extensions` map; opaque to core scheduling, RACI, and the server. Each namespace has its own schema version |
+
+## Invariants
+
+Invariants are checked by the core on every document snapshot. Violations are
+reported in the integrity panel; hard violations block imports and API writes.
+Offline editing may create transient violations, which must be visible, not silently
+repaired.
+
+| ID | Invariant | Enforcement |
+|---|---|---|
+| I-01 | Exactly one non-deleted root work item of kind `project` (parent is null) | Core validation; import |
+| I-02 | The parent graph is acyclic and every parent exists | Core validation before apply and after merge |
+| I-03 | An item is not its own ancestor; reparenting cannot create a cycle | UI guard + post-merge check |
+| I-04 | Dependency endpoints exist, are distinct, and the pair is unique | Deterministic key; validation |
+| I-05 | An assignment pair `(item, member)` is unique and its role is one of R, A, C, I | Deterministic key; validation |
+| I-06 | A RACI row has exactly one accountable and at least one responsible after combining derived and manual entries; otherwise it is flagged | Derivation + validation (warning) |
+| I-07 | FMEA scores are integers within the project's common O/S/D scale (`fmea_scale_min` … `fmea_scale_max`, default 1–10); RPN equals S × O × D and its normalized percentage is `RPN / fmea_scale_max³ × 100`; out-of-range scores are rejected | Core validation; commands |
+| I-08 | A milestone has zero duration and no children; a work package is a leaf; the project root cannot be deleted | Validation; UI conversion prompt |
+| I-09 | Duration is a non-negative integer; a milestone has zero duration; `constraint_date` is present exactly when the constraint type needs it; actual dates, when present, are not inverted | Schedule engine; validation |
+| I-10 | Percent complete is an integer from 0 to 100; summary values are derived from children | Derivation |
+| I-11 | Money is stored as integer minor units and a project-wide currency; effort is integer minutes | Model types; import validation |
+| I-12 | Deleted items are excluded from views but remain recoverable | Tombstone flag |
+| I-13 | An OBS manager is an active member; an item's owner unit exists | Validation (warning) |
+| I-14 | Constraint type and date are compatible; dates fall on working days or are flagged | Schedule engine |
+| I-15 | `resource_overlap_policy` is one of `ask`, `prevent`, `warn`; `prevent` never creates dependency rows, and an overlap that a hard constraint prevents resolving is reported, not hidden | Validation; schedule engine |
+| I-16 | Project settings contain supported enum values; `pert_notation` is presentation-only and never changes scheduling inputs | Validation; view code |
+| I-17 | Extension namespaces match a stable, namespaced key and their records use UUIDv7 IDs and JSON-compatible scalar/array/map values; unknown namespaces are preserved, never dropped on load or save | Extension registry; CRDT mapping tests |
+| I-18 | Extension data never changes core schedule, RACI, or validation results; a missing module or plugin makes its data unavailable to that client, not the project invalid | Core boundary; plugin loader |
+| I-19 | `fmea_scale_min` and `fmea_scale_max` are integers with `1 <= min < max <= 20`; `fmea_thresholds` has 1–8 bands, starts at 0%, is strictly increasing, uses a supported colour, has a non-empty label on every band, and leaves no gaps; changing the scale is rejected if any stored score falls outside the new range, while editing bands never changes stored scores | Settings validation; FMEA editor |
+| I-20 | Calendar weekday lists contain ISO weekdays 1–7, `working_days` is non-empty and disjoint from `weekend_days`; every day off has a unique ID and non-empty label and its rule fields are valid for its kind; every `HolidayPackState` names a known pack; unknown holiday keys in `disabled_keys` are preserved but ignored, and the calendar always leaves at least one working weekday. Calendar changes trigger a Gantt reschedule but never change PERT durations or the PERT critical path | Calendar editor; schedule engine |
+
+## Identity, keys, and concurrency
+
+- Entity IDs are **UUIDv7 strings generated by the client**. They are unique without
+  a server round-trip and sort roughly by creation time.
+- Join entities use deterministic composite keys so that concurrent creation of the
+  same relation converges instead of duplicating:
+  - assignment key: `item_id + ":" + member_id`
+  - dependency key: `predecessor_id + ":" + successor_id`
+- WBS codes (`1.2.3`) are **display values derived from tree position**, not identity.
+  Moving a node changes its code and its descendants' codes; references use IDs.
+- References are always IDs. Entities never embed other entities, which keeps moves
+  and merges cheap and avoids moving nested CRDT containers.
+- Concurrent edits to the same scalar field resolve by the CRDT's last-writer-wins
+  rule. The merge outcome is deterministic for a given set of updates, but the UI
+  must not promise "my value wins".
+
+## Value conventions
+
+| Concept | Representation | Rule |
+|---|---|---|
+| Dates | ISO 8601 `YYYY-MM-DD` | Planning dates are calendar dates in the project timezone |
+| Timestamps | RFC 3339 UTC | Audit and comment creation |
+| Durations | Integer working days | Counted in the project calendar; zero only for milestones |
+| Effort | Integer minutes | Avoids floating-point drift; displayed as hours |
+| Estimates | Integer minutes for O, M, P | Expected value computed as a float, then rounded when applied |
+| Money | Integer minor units + project currency | No per-item currency in 1.0; no floats |
+| Percentages | Integer 0–100 | Allocation and completion |
+| Scores | Integer within the project FMEA scale (default 1–10) | FMEA O, S, and D; one shared scale and never zero |
+| Enumerations | String tokens | Kinds and statuses are lower-case (`work_package`, `in_progress`); established acronyms keep their case (`R`, `FS`, `ASAP`) |
+
+## Stored versus derived
+
+| Value | Stored? | Derived from |
+|---|---|---|
+| WBS code | No | Tree position |
+| Summary effort, cost, dates, percent | No | Leaf values, calendar, weighting policy |
+| Schedule dates, float, critical flag | No | Dependencies, durations, calendar, constraints, responsibility-overlap policy |
+| Project settings (`duration_source`, `rollup_weight`, `resource_overlap_policy`, `pert_notation`, `fmea_scale_min`, `fmea_scale_max`, `fmea_thresholds`) | Yes | User action; shared with collaborators. `pert_notation` changes only the PERT drawing; the FMEA scale and bands change scoring/colouring, not stored scores |
+| Calendar (`working_days`, `weekend_days`, `weekends_are_days_off`, `hours_per_day`, `days_off`, `holiday_packs`) | Yes | User action; shared. Effective days off and holiday dates are derived from the rules and enabled packs |
+| Effective non-working days | No | Weekly pattern plus enabled day-off rules and enabled holiday-pack holidays |
+| Extension namespaces and records | Yes | Module/plugin action; opaque to core derivations. Unknown namespaces survive every load, merge, and export |
+| Responsibility overlaps, unresolved overlaps, resource adjustments | No | RACI R holders, scheduled dates, calendar, project policy |
+| PERT expected duration, standard deviation, duration float, logical critical path, probability | No | O/M/P estimates and dependency durations; no calendar or dates |
+| RACI cells (derived part) | No | WBS owners + OBS managers + members |
+| RACI assignments | Yes (`source=explicit` or `imported`) | User action or import; derived cells are not stored |
+| FMEA RPN, normalized percent, criticality band | No | S × O × D, project scale, and ordered criticality bands |
+| Completion variance | No | Baseline entries versus current values |
+| OBS manager | Yes | User action |
+
+## CRDT representation
+
+The document is one `pycrdt.Doc` per project. The root is a `Y.Map` with a stable set
+of collection keys; each collection is a `Y.Map` keyed by entity identity. Scalars are
+stored directly in entity maps; the very small number of ordered lists (comment
+messages, tags) use `Y.Array`.
+
+```text
+Y.Doc
+  meta            Y.Map
+    project       Y.Map   project metadata and settings
+    calendar      Y.Map   one calendar document
+    schema_version int
+  items           Y.Map   id -> item Y.Map
+  org_units       Y.Map   id -> org unit Y.Map
+  extensions      Y.Map   namespace -> { schema_version, records Y.Map }
+  members         Y.Map   id -> member Y.Map
+  dependencies    Y.Map   "pred:succ" -> dependency Y.Map
+  assignments     Y.Map   "item:member" -> assignment Y.Map
+  failure_modes   Y.Map   id -> failure mode Y.Map
+  comments        Y.Map   thread id -> thread Y.Map (messages: Y.Array)
+  baselines       Y.Map   baseline id -> entries Y.Map
+```
+
+| Collection | Key | Why |
+|---|---|---|
+| `items` | Item UUID | Stable references across moves; no array reindexing |
+| `org_units` | Unit UUID | Same |
+| `members` | Member UUID | Same |
+| `dependencies` | `pred:succ` | Concurrent duplicate creation converges to one edge |
+| `assignments` | `item:member` | Concurrent duplicate assignment converges to one row |
+| `failure_modes` | UUID | Multiple failure modes per item are expected |
+| `baselines` | Baseline UUID | Baselines are immutable once captured |
+
+Rules for the mapping layer (`dyp/collab`):
+
+1. Only scalar values, `Y.Map`, `Y.Array`, and `Y.Text` appear in the document. No
+   Python objects, datetimes, decimals, or enums — convert to tokens and integers.
+2. A cleared optional field is set to `null`; it is not deleted, so observers see the
+   change and merges remain predictable.
+3. Deleting an entity sets `deleted: true`. The CRDT key is not removed until a
+   maintenance compaction, so references and undo remain valid.
+4. Derived values are never written to the document.
+5. Unknown fields read from a newer minor version are preserved in a per-entity
+   `extensions` map and ignored by older clients. Module/plugin records live in the
+   separate top-level `extensions` collection, keyed by namespace; the two must not be
+   conflated.
+6. The top-level `extensions` collection is optional. A document without it is valid;
+   a client that does not know a namespace leaves the records untouched.
+7. `meta.schema_version` drives forward migrations. A document with a newer **major**
+   schema version is refused with a clear error instead of being edited.
+
+## Lifecycle and deletion
+
+```mermaid
+stateDiagram-v2
+  [*] --> Active
+  Active --> Deleted: soft delete
+  Deleted --> Active: restore
+  Deleted --> Purged: maintenance compaction
+  Purged --> [*]
+```
+
+- Soft delete is immediate and reversible; views filter `deleted`.
+- Purging removes unreachable entities only during an explicit maintenance action
+  with no clients connected. The default retention is 30 days.
+- Deleting a summary does not cascade-delete children; children become orphaned and
+  are surfaced in the integrity panel, where the user chooses to reparent, delete, or
+  restore the parent.
+- Concurrent delete and edit: the `deleted` flag and the edited field are separate
+  CRDT values, so both survive; the outcome is visible and reversible.
+
+## Schema evolution
+
+- The CRDT layer is schema-agnostic; application migrations run when a document is
+  opened and are recorded in `meta.schema_version`.
+- Migrations are pure functions over the document and are tested against fixture
+  documents from every prior release.
+- Exports embed the schema version; importers accept the current major version and
+  migrate older ones.

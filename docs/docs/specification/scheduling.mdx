@@ -1,0 +1,350 @@
+---
+title: Scheduling and PERT
+sidebar_position: 6
+description: Calendar arithmetic, dependency types, the forward and backward pass, constraints, critical path, and three-point estimates.
+---
+
+# Scheduling and PERT
+
+The scheduling core is deterministic, pure, and split into two layers:
+
+- **PERT — duration only.** It reads estimates and dependency edges and returns expected
+  durations, duration variance/float, and the logical critical path. It never reads the
+  calendar, constraints, or planned dates.
+- **Gantt — calendar projection.** It takes active durations (manual or PERT expected),
+  the calendar, and constraints, and returns planned dates and schedule float.
+
+The Gantt is the only layer that assigns dates. It performs no general resource leveling
+in 1.0. It does support one explicit, RACI-driven exception: a **responsibility-overlap
+policy** that can either warn about, or deterministically sequence, work packages
+sharing a responsible member.
+
+## Calendar arithmetic
+
+The Gantt layer works in calendar dates in the project timezone. PERT never enters this
+section; it has no calendar and no dates. The calendar defines:
+
+- `working_days`: the base working weekdays (default Monday–Friday);
+- `weekend_days`: the weekend (default Saturday/Sunday);
+- `weekends_are_days_off`: whether weekend days are non-working (default `true`);
+- `hours_per_day`: used to convert effort to duration (default 8);
+- `days_off`: one-off dates and recurring rules (annual month/day, Easter offset, nth
+  weekday, last weekday), each individually enabled;
+- `holiday_packs`: disabled-by-default France, UK, US, Germany, Spain, Italy, and
+  Switzerland packs; an enabled pack contributes its national/federal holidays except
+  the holiday keys the user disabled.
+
+A date is working when its weekday is in `working_days`, or its weekday is in
+`weekend_days` and `weekends_are_days_off` is false, and no enabled day-off rule
+matches. At least one weekday must remain working. Recurring rules are resolved for the
+requested year with the Gregorian calendar; an nth-weekday rule with no fifth occurrence
+simply produces no day that year. Moving an enabled day off or pack changes the
+schedule; it never changes PERT durations or the PERT critical path.
+
+A date is converted to a **working-day index** by counting working days from the
+project start. All arithmetic below happens on that index, so weekends, days off, and
+holidays never shift a calculation silently. Durations are inclusive working days:
+
+```text
+finish_index = start_index + duration - 1      # duration >= 1
+finish_index = start_index                     # duration = 0 (milestone)
+```
+
+Converting back to dates is a lookup. Items whose dates fall on non-working days are
+flagged, not moved.
+
+## Network model
+
+- Nodes are non-summary work items: work packages and milestones.
+- Edges are dependencies with a type and a lag in working days. Lag may be negative;
+  the UI warns when it produces a date before the predecessor.
+- Summary dates, effort, cost, and completion are rolled up from leaves. They are not
+  scheduled.
+- A dependency touching a summary is rejected.
+- Cycles are rejected by validation before scheduling. The engine still detects them
+  and returns a diagnostic instead of looping.
+
+## Dependency types
+
+With `start` and `finish` indices, duration `d`, and lag `L`:
+
+| Type | Meaning | Forward constraint | Backward constraint |
+|---|---|---|---|
+| FS | Finish to start | `succ.start >= pred.finish + 1 + L` | `pred.finish <= succ.start - 1 - L` |
+| SS | Start to start | `succ.start >= pred.start + L` | `pred.start <= succ.start - L` |
+| FF | Finish to finish | `succ.finish >= pred.finish + L` | `pred.finish <= succ.finish - L` |
+| SF | Start to finish | `succ.finish >= pred.start + L` | `pred.start <= succ.finish - L` |
+
+Forward constraints on a finish are converted to a start bound with
+`start = finish - d + 1`. All four types are supported because MS Project and
+ProjectLibre files use them; FS dominates in practice.
+
+## Forward pass
+
+Process nodes in topological order:
+
+```text
+for node in topological_order:
+    start = calendar.project_start_index
+    if node.constraint in (SNET, MSO):
+        start = max(start, constraint_index)
+    for edge in incoming(node):
+        start = max(start, forward_bound(edge))
+    node.start = start
+    node.finish = start + node.duration - 1
+    if node.constraint == FNET:
+        node.finish = max(node.finish, constraint_index)
+        node.start = node.finish - node.duration + 1
+```
+
+`MSO` (must start on) is applied after dependency bounds and conflicts are reported:
+the constraint wins, and the violated edge is listed in the integrity panel.
+`MFO` is applied in the backward pass and can create negative float.
+
+## Backward pass
+
+The project finish is the maximum early finish. Set each node's late finish to that
+value (or to its `FNLT` / `MFO` bound when present), then process in reverse
+topological order:
+
+```text
+for node in reverse_topological_order:
+    late_finish = project_finish
+    if node.constraint in (FNLT, MFO):
+        late_finish = min(late_finish, constraint_index)
+    for edge in outgoing(node):
+        late_finish = min(late_finish, backward_bound(edge))
+    node.late_finish = late_finish
+    node.late_start = late_finish - node.duration + 1
+    node.total_float = node.late_start - node.start
+```
+
+Constraints that force a node earlier than its dependencies can require another
+forward/backward iteration. The engine repeats both passes until no date changes, with
+a cap of 100 iterations; exceeding the cap is reported as a scheduling error. The cap
+exists because `MSO` plus tight dependencies can otherwise oscillate.
+
+## Constraints
+
+| Constraint | MSPDI type | Applied |
+|---|---|---|
+| As soon as possible (default) | 0 | No bound |
+| As late as possible | 1 | Not supported in 1.0; imported as ASAP with a warning |
+| Must start on | 2 | Fixed early start; conflicts reported |
+| Must finish on | 3 | Fixed late finish; conflicts reported |
+| Start no earlier than | 4 | Lower bound on early start |
+| Start no later than | 5 | Imported as a deadline warning; not enforced |
+| Finish no earlier than | 6 | Lower bound on early finish |
+| Finish no later than | 7 | Upper bound on late finish (deadline) |
+
+## Critical path
+
+- Total float is `late_start - early_start` (equal to `late_finish - early_finish` for
+  a valid schedule).
+- **Critical** means total float is zero, within a one-day tolerance for calendar
+  conversion. Negative float marks a violated deadline.
+- **Near-critical** is a display option (default float of 1 working day or less).
+- If several paths tie, all are critical. The critical path is returned as one sorted
+  list, with ties broken by item ID, so tests and exports are stable.
+- A milestone on the critical path is marked critical.
+
+Example: A duration 3 (days 1–3), FS to B duration 2 (days 4–5). Project finish is
+day 5. A and B both have zero float and are critical.
+
+## Progress and baseline
+
+- `percent_complete` is entered per leaf; summary completion is duration-weighted or
+  effort-weighted according to `rollup_weight` (default `effort`).
+- Actual start and finish dates may be recorded. The Gantt draws planned and actual
+  bars and a slippage indicator.
+- Baseline entries are frozen when a baseline is captured. Variance is
+  `current - baseline` for start, finish, effort, and cost.
+- Earned value metrics are out of scope for 1.0.
+
+## PERT (duration-only)
+
+PERT uses the same dependency network but **no calendar and no dates**. It reads only
+the three estimates and dependency edges. Each work package may carry three estimates
+in minutes:
+
+```text
+expected_minutes = (O + 4M + P) / 6
+std_dev_minutes  = (P - O) / 6
+variance_minutes = std_dev_minutes ** 2
+```
+
+Displayed in working days using the project's hours per day. Validation requires
+`0 <= O <= M <= P`, with `O < P` for a non-zero standard deviation. PERT's float is a
+**duration float** in working days, computed from expected durations and dependency
+logic only; it is not a calendar float and never depends on a start date. Its critical
+path is the longest path by expected duration.
+
+### Applying expected durations
+
+The PERT view shows unrounded expected durations. The Gantt layer can use them only
+after conversion to whole working days:
+
+- Work package: `max(1, round_half_up(expected_days))`.
+- Milestone: always 0.
+- The Gantt shows an indicator when a displayed PERT duration was rounded for
+  scheduling, and the PERT table shows both values.
+
+`duration_source` selects manual durations or PERT expected durations for the Gantt.
+With `pert`, the Gantt must use the PERT expected durations and the PERT logical
+critical path; it may still apply the calendar and constraints to place dates, and it
+reports any schedule-critical difference instead of silently replacing the PERT path.
+With `manual`, the Gantt uses manual durations and the PERT estimates are not applied.
+
+### Probability by target duration
+
+PERT does not accept a target date. The probability is computed for a **target
+duration** in working days:
+
+```text
+target_days    = requested duration
+path_mean_days = sum(expected_days)
+path_variance  = sum(variance_days)
+z              = (target_days - path_mean_days) / sqrt(path_variance)
+probability    = normal_cdf(z)
+```
+
+The result is a critical-path estimate, not a promise about the whole project. It
+assumes independent activity durations; shared resources and responsibility overlaps
+violate that assumption. The UI labels the assumption and shows the durations, never
+calendar dates.
+
+With no variance (all estimates equal), the probability is a step function: 1.0 at or
+after the deterministic finish, 0 before.
+
+Caveats, which the UI must state next to the number:
+
+- The normal approximation is weak for short paths and skewed estimates.
+- Summing variances assumes independence; shared resources and common causes violate
+  it.
+- The critical path can change after a merge, and a non-critical path may determine a
+  late finish. The 1.0 probability is therefore labelled **critical-path estimate**,
+  not project confidence.
+- Monte Carlo simulation is planned after 1.0.
+
+## Responsibility overlap policy
+
+The scheduler accepts `resource_overlap_policy` from project settings: `ask`,
+`prevent`, or `warn`. `ask` is computed like `warn` and additionally returns
+`needs_policy_choice = true` when at least one conflict exists; the client owns the
+prompt. The policy is described with its UI in
+[Methodology links](./methodology-links#raci-to-gantt-responsibility-overlaps).
+
+The engine receives the resolved responsible-member set for each work package from the
+RACI derivation. It does not read roles `A`, `C`, or `I`, and it does not use
+`allocation_pct` in 1.0.
+
+### Detection
+
+```text
+for member in active_members:
+    tasks = scheduled_work_packages where member in responsible_members(task)
+    sort tasks by (start, finish, item_id)
+    for each pair whose working-day intervals intersect:
+        overlaps.append(Overlap(member, task_a, task_b, shared_days))
+```
+
+Only work packages are considered. A milestone has no responsible row and is never
+reported as an overlap. The result is sorted by employee ID, then task IDs, so the
+warning list and tests are deterministic.
+
+### Warn and ask
+
+The normal dependency/constraint pass runs unchanged. The result contains the overlap
+list and no date adjustments. `ask` adds the prompt flag. The engine never blocks a
+schedule because of an overlap.
+
+### Prevent
+
+Prevent runs a resource-constrained serial schedule generation pass, then the normal
+backward pass:
+
+```text
+normal = forward_pass(project)                      # priority keys and project start
+order = topological_order(work_packages,
+                          tie_break=(normal.early_start, wbs_position_path, id))
+busy = {}
+scheduled = {}
+
+for task in order:
+    ready = dependency_ready(task, scheduled, normal.project_start)
+
+    for member in responsible_members(task):
+        ready = max(ready, busy.get(member, ready - 1) + 1)
+
+    task.start = apply_hard_constraints(task, ready)
+    task.finish = task.start + task.duration - 1
+
+    if task.start < ready:
+        unresolved.append(task)
+
+    scheduled[task] = (task.start, task.finish)
+
+    for member in responsible_members(task):
+        busy[member] = task.finish
+
+backward_pass(schedule)                             # float and critical path
+```
+
+`dependency_ready` evaluates all incoming edges against scheduled predecessors with
+the normal formulas: `FS = pred.finish + lag + 1`, `SS = pred.start + lag`,
+`FF = pred.finish + lag - duration + 1`, `SF = pred.start + lag - duration + 1`.
+
+Properties:
+
+- The order is topological, so predecessors are placed before successors. Ties are
+  broken by normal early start, WBS position path, then item ID, independent of hash or
+  dictionary iteration order.
+- SS, FF, and SF successors are delayed when their predecessor moves, because the
+  serial pass evaluates the real dependency formulas rather than appending tasks to a
+  frozen normal schedule.
+- A task with several responsible members waits for all of them, then occupies all of
+  them. This is intentionally conservative and easy to explain.
+- The pass adds no dependency rows. The shift is a derived scheduling input, not a
+  document mutation, so it cannot create a cycle in the stored graph and cannot appear
+  as a false arrow in an export.
+- A hard `MSO`, `MFO`, `FNLT`, or deadline may pull a task earlier than resource
+  readiness and make the shift impossible; the constraint wins, the overlap remains in
+  the result as `unresolved`, and the integrity panel reports the conflict. Prevent is
+  best effort, not a guarantee.
+- Project finish, total float, and the critical path are recomputed after sequencing.
+  The result exposes `resource_adjustments` so the client can badge moved bars and
+  explain the new dates.
+- This is **not** full resource leveling: no allocation arithmetic, cost trade-offs,
+  resource-specific calendars, or cross-project optimization. Those remain post-1.0.
+
+### Result fields
+
+The schedule result gains three derived fields:
+
+| Field | Meaning |
+|---|---|
+| `overlaps` | Sorted list of `{member_id, item_a, item_b, shared_days}` |
+| `unresolved_overlaps` | Conflicts that `prevent` could not remove without violating a hard constraint |
+| `resource_adjustments` | Items whose start moved because of `prevent`, with the normal and adjusted dates |
+
+None of these fields is persisted in the document. They are computed from the
+document, the calendar, and the policy on every snapshot.
+
+## Performance and determinism
+
+- Target: full recompute of 10,000 items in under one second on a laptop.
+- Complexity is `O(V + E)` per pass, plus calendar lookups cached per index.
+- Node and edge iteration uses sorted IDs where order can affect tie-breaking.
+- The engine returns a result object with dates, float, critical flags, diagnostics,
+  and an input revision. The client discards results whose revision is stale.
+- The same engine runs in tests, the client, and the server-side export path.
+
+## Out of scope for 1.0
+
+- Full resource leveling: allocation-based load, cost trade-offs, resource-specific
+  calendars, and automatic resolution of any overallocated assignment. The limited
+  same-responsible-person policy above is in scope; this broader form is not.
+- Cost-loaded schedules and earned value.
+- Multiple calendars per project.
+- ALAP scheduling and start-no-later-than enforcement.
+- Working time below one day granularity.

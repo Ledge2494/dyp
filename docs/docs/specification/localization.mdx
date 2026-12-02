@@ -1,0 +1,198 @@
+---
+title: Localization and notation
+sidebar_position: 5.5
+description: How locale-specific vocabulary and the two PERT network notations map onto one project model.
+---
+
+# Localization and notation
+
+Project-management methods are not written the same way in every language. The
+differences are usually **vocabulary** (WBS, OTP, PSP), **notation** (activity-on-node
+versus activity-on-arrow), or **report layout** (an FMEA table versus a criticality
+matrix). None of them changes the underlying project: the same work packages,
+dependencies, assignments, and estimates must produce the same results in every
+presentation — durations and duration float always, calendar dates only where the view
+computes them.
+
+DYP therefore separates three layers:
+
+| Layer | What changes | Stored in the project? |
+|---|---|---|
+| Model | Work items, dependencies, assignments, estimates, scores | Yes — one canonical model |
+| Vocabulary | Display names such as WBS/OTP, FMEA/AMDEC, RACI/RAM | No — presentation and documentation |
+| Notation | How a view draws that model, especially PERT AON versus AOA | Only the view choice, never a second model |
+
+Localization never creates a second schedule, a second set of dates, or a
+locale-specific document format.
+
+## Choosing the PERT notation
+
+PERT is taught in two related drawing conventions:
+
+- **Activity-on-node (AON)** — activities are nodes, arrows are precedence. This is the
+  common English presentation and the basis of the precedence diagramming method (PDM).
+- **Activity-on-arrow (AOA)** — events are nodes, activities are arrows. This is the
+  classic PERT presentation and remains common in French material, where the
+  activity-on-node variant is often called MPM (*Méthode des potentiels Metra*).
+
+Both are projections of the same precedence graph. DYP stores one graph and one
+schedule; switching notation only changes the drawing.
+
+```mermaid
+flowchart LR
+  subgraph AON["Activity-on-node"]
+    A0([Start]) --> A["A<br/>5 d"]
+    A --> B["B<br/>3 d"]
+    A --> C["C<br/>4 d"]
+    B --> D["D<br/>2 d"]
+    C --> D
+    D --> A1([End])
+  end
+```
+
+```mermaid
+flowchart LR
+  subgraph AOA["Activity-on-arrow"]
+    E1(("1")) -->|"A / 5"| E2(("2"))
+    E2 -->|"B / 3"| E3(("3"))
+    E2 -->|"C / 4"| E4(("4"))
+    E3 -.->|"dummy / 0"| E4
+    E4 -->|"D / 2"| E5(("5"))
+  end
+```
+
+The AOA example uses a **dummy arrow** (dashed, zero duration) so that B and C can merge
+before D without giving two activities the same pair of endpoint events. Dummies are
+derived by the renderer; they are not work items and are never stored.
+
+### The project setting
+
+| Setting | Values | Default | Scope |
+|---|---|---|---|
+| `pert_notation` | `aon`, `aoa` | `aon` | Shared project setting in `meta.project.settings` |
+
+- The setting is shared, like `duration_source` and `resource_overlap_policy`. One
+  collaborator changing it changes the drawing for everyone, not the dates.
+- The desktop client exposes it in the PERT toolbar and in project settings. Viewers see
+  the current notation but cannot change it.
+- New projects seed the value from the creating user's client preference, then from
+  `defaults.pert_notation`, then from `aon`.
+- Changing notation invalidates the layout, never the schedule. No schedule result is
+  written back to the document.
+
+DYP does **not** infer the notation from the operating-system locale. A project can have
+collaborators in several countries; silently drawing a different diagram for each person
+would make review and screenshots ambiguous. The notation is an explicit project choice,
+with documented locale conventions as guidance.
+
+### What each notation can show
+
+| Property | AON | AOA |
+|---|---|---|
+| Node | Work package or milestone | Event (start/finish of one or more activities) |
+| Arrow | Dependency with type and lag | Activity; dummy arrows express logic |
+| Dependency types | FS, SS, FF, SF and lag | Finish-to-start with zero lag only |
+| Editing | Normal graph editing | Read-only projection |
+| Timing labels | Expected duration, duration float, logical critical path; no calendar dates | Event earliest/latest duration offsets; arrow labels for activity duration and duration float; no calendar dates |
+| Default | Yes | Optional, per project |
+
+AOA is deliberately a **read-only** view. Classic activity-on-arrow has no direct way to
+express start-to-start, finish-to-finish, start-to-finish, or lag without inventing
+activities, so DYP refuses to approximate them. If a project contains any dependency
+other than finish-to-start with zero lag, the PERT view shows a notice and renders AON;
+the stored `pert_notation` is left unchanged. Remove the unsupported edges or switch the
+setting explicitly.
+
+### AOA event times
+
+The AOA renderer derives the event graph from the PERT duration results, not from any calendar:
+
+1. Create a start event and a finish event for each work package.
+2. Merge a predecessor's finish event with each successor's start event for every
+   finish-to-start edge.
+3. Insert a dummy event and dummy arrow where two activities would otherwise share both
+   endpoint events, so every activity arrow remains distinguishable.
+4. Number events in topological order, breaking ties by event key derived from work-item
+   IDs. The layout is deterministic; panning and zooming do not renumber.
+
+Each event circle can show its earliest and latest **duration offset**, computed from
+the same PERT duration results:
+
+- earliest event time = the earliest the event can occur given all incoming activities;
+- latest event time = the latest it can occur without delaying the project finish.
+
+A critical event has equal earliest and latest duration offsets. Activity arrows carry
+the work package name, duration, and duration float; critical arrows follow the PERT
+logical critical path and use the same pattern/label as the Gantt when PERT durations are
+active. The AOA inspector lists the underlying work package for an arrow,
+so a user can select the arrow and jump to the editable AON node or the Gantt row.
+
+Milestones map to event circles. Summaries are never drawn as activities or events.
+
+## Terminology across locales
+
+The following table records the vocabulary the documentation and UI helper text should
+recognise. The **model column** is what DYP stores; the other columns are labels a user
+may bring from local practice.
+
+| Method | English | French | German | Representation note |
+|---|---|---|---|---|
+| WBS | Work Breakdown Structure | OTP (*organigramme des tâches du projet*) or SDP (*structure de découpage du projet*) | PSP (*Projektstrukturplan*) | Tree or indented outline; leaf is a work package (*lot de travaux*, *Arbeitspaket*). WBS codes and numbering conventions differ, semantics do not. |
+| OBS | Organisational Breakdown Structure | Organigramme fonctionnel / structure organisationnelle | OBS or organisation chart | Hierarchy of units and managers; feeds RACI accountability. |
+| Gantt | Gantt chart | Diagramme de Gantt | Gantt-Diagramm / Balkenplan | Calendar-based bars, not a dependency-only network. Week start, holidays, and date formatting vary. |
+| PERT | PERT / AON / PDM | PERT (often AOA) / MPM (AON) | Netzplantechnik: EKN (event-on-node), VKN (activity-on-node), VPN (activity-on-arrow) | Same precedence data, two notations. DYP labels the notation instead of relying on the word PERT. |
+| RACI | RACI / RASCI / RACI-VS | RACI / RAM (*responsibility assignment matrix*); RASCI | RACI | Matrix of activities against roles. Classic RACI uses R, A, C, I; variants add S, V, or other letters. |
+| FMEA | FMEA / FMECA | AMDE (FMEA) / AMDEC (FMECA) | FMEA / FMECA | Table of failure modes and scores. FMECA adds a criticality ranking; AMDEC also uses *criticité* / IPR. |
+
+### What DYP implements in 1.0
+
+- **PERT:** both AON and AOA drawings, selected by `pert_notation`.
+- **WBS/OBS/Gantt:** the same tree and bar model everywhere; localized vocabulary appears
+  in documentation and helper text, not as an alternative data model.
+- **RACI:** the classic four roles R, A, C, I. RASCI/RACI-VS letters are documented as
+  variants but are not additional roles in 1.0; adding a role changes validation and the
+  RACI-to-Gantt overlap rule, so it is a later feature.
+- **FMEA:** S, O, D, and RPN on a project-wide O/S/D scale (default 1–10, selectable
+  up to 20), with normalized risk and configurable criticality bands. AMDE/AMDEC
+  terminology is documented; a separate FMECA criticality score (for example
+  `F × G × D` or a criticality matrix) is not stored in 1.0. RPN and its normalized
+  percentage remain the ranking values.
+- **UI language:** English in 1.0. Localized method terms are reference material and
+  helper text, not a complete translated interface.
+
+:::note Why not one diagram per locale?
+A diagram is a shared artifact. If the server or each client silently chose AOA for
+French users and AON for English users, two people reviewing the same project would see
+different drawings and could misread a dependency. The notation is therefore a project
+setting, visible to everyone, and can be changed without touching the schedule.
+:::
+
+## Terminology and source notes
+
+The conventions above are drawn from widely used reference material; they are
+descriptive, not normative. Where sources disagree, DYP follows the underlying method
+and labels the drawing rather than claiming one national standard.
+
+- [PERT — English Wikipedia](https://en.wikipedia.org/wiki/Program_evaluation_and_review_technique)
+  describes the event-oriented method and distinguishes AOA from AON.
+- [PERT — French Wikipedia](https://fr.wikipedia.org/wiki/PERT) presents the
+  event/step network used in French material and links PERT to MPM.
+- [WBS — French Wikipedia](https://fr.wikipedia.org/wiki/Organigramme_des_t%C3%A2ches_du_projet)
+  documents OTP/SDP terminology and the work-package/ISO context.
+- [Projektstrukturplan — German Wikipedia](https://de.wikipedia.org/wiki/Projektstrukturplan)
+  documents PSP terminology and tree/outline forms.
+- [RACI — French Wikipedia](https://fr.wikipedia.org/wiki/RACI) documents RACI/RAM and
+  the RASCI and RACI-VS variants.
+- [AMDEC — French Wikipedia](https://fr.wikipedia.org/wiki/Analyse_des_modes_de_d%C3%A9faillance,_de_leurs_effets_et_de_leur_criticit%C3%A9)
+  documents AMDE/AMDEC and criticality (`F × G × D`, IPR).
+- [Netzplantechnik — German Wikipedia](https://de.wikipedia.org/wiki/Netzplantechnik)
+  distinguishes EKN, VKN, and VPN.
+
+## Related pages
+
+- [Methodology links](./methodology-links) — how PERT and the Gantt share one network,
+  and how RACI feeds the responsibility-overlap policy.
+- [Scheduling](./scheduling) — the computation both drawings project.
+- [Desktop client](./client) — the PERT toolbar and project settings.
+- [Glossary](../reference/glossary) — short definitions of AON, AOA, MPM, EKN, VKN, and
+  VPN.

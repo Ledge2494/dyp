@@ -1,0 +1,193 @@
+---
+sidebar_position: 3.6
+title: Holiday packs
+description: Bundled, disabled-by-default national holiday data and the rules it uses.
+---
+
+# Holiday packs
+
+DYP ships holiday data as **disabled-by-default packs**. A pack is a bundled resource,
+not a network service and not project data. Enabling one adds its holidays to the
+project calendar; every holiday can then be disabled individually without editing the
+pack.
+
+Packs use the calendar rule kinds described in [Scheduling](../specification/scheduling):
+
+- `annual_date` — a fixed month/day;
+- `easter_offset` — a day offset from Western Easter Sunday;
+- `nth_weekday` — the nth weekday of a month (1–5);
+- `last_weekday` — the last weekday of a month.
+
+A pack only covers the **national or federal** holidays listed below. Regional,
+cantonal, state, and employer-specific days are not included; add them as user days
+off. Substitute/observed days are not generated automatically in 1.0, except where a
+rule is explicitly listed as a weekday rule. If a fixed holiday falls on a weekend and
+your team observes it on another day, add that day as a user day off.
+
+## Pack format
+
+Pack definitions live in `resources/holidays/<pack_id>.toml` and are versioned with the
+application. Official sources used to review the lists: [service-public.fr](https://www.service-public.fr/)
+(France), [GOV.UK bank holidays](https://www.gov.uk/bank-holidays) (UK),
+[OPM federal holidays](https://www.opm.gov/policy-data-oversight/pay-leave/federal-holidays/)
+(US), the German Federal Ministry of the Interior, Spain's [BOE](https://www.boe.es/),
+Italy's [Governo](https://www.governo.it/), and Switzerland's
+[admin.ch](https://www.admin.ch/).
+
+```toml
+id = "fr"
+name = "France"
+scope = "national"
+version = "2026.1"
+source = "https://www.service-public.fr/"
+
+[[holidays]]
+key = "new_year"
+label = "New Year's Day"
+kind = "annual_date"
+month = 1
+day = 1
+
+[[holidays]]
+key = "easter_monday"
+label = "Easter Monday"
+kind = "easter_offset"
+offset_days = 1
+```
+
+`key` is stable and is what `disabled_keys` stores. `label` is the display name and may
+be localized by the UI later; the pack file remains the source of truth for the
+holiday's rule.
+
+## France (`fr`)
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `easter_monday` | Easter Monday | Easter +1 |
+| `labour_day` | Labour Day | 1 May |
+| `victory_1945` | Victory in Europe Day | 8 May |
+| `ascension` | Ascension Day | Easter +39 |
+| `whit_monday` | Whit Monday | Easter +50 |
+| `bastille_day` | Bastille Day | 14 July |
+| `assumption` | Assumption of Mary | 15 August |
+| `all_saints` | All Saints' Day | 1 November |
+| `armistice` | Armistice Day | 11 November |
+| `christmas` | Christmas Day | 25 December |
+
+## United Kingdom (`gb`)
+
+Scope: **England and Wales** bank holidays. Scotland and Northern Ireland have
+different holidays and are not separately modeled.
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `good_friday` | Good Friday | Easter −2 |
+| `easter_monday` | Easter Monday | Easter +1 |
+| `early_may` | Early May bank holiday | 1st Monday in May |
+| `spring_bank` | Spring bank holiday | Last Monday in May |
+| `summer_bank` | Summer bank holiday | Last Monday in August |
+| `christmas` | Christmas Day | 25 December |
+| `boxing_day` | Boxing Day | 26 December |
+
+## United States (`us`)
+
+Scope: **federal holidays**, using their statutory dates. The pack does not shift a
+Saturday holiday to the preceding Friday or a Sunday holiday to the following Monday;
+add the observed day as a user day off if needed.
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `mlk` | Martin Luther King Jr. Day | 3rd Monday in January |
+| `washington` | Washington's Birthday | 3rd Monday in February |
+| `memorial` | Memorial Day | Last Monday in May |
+| `juneteenth` | Juneteenth | 19 June |
+| `independence` | Independence Day | 4 July |
+| `labor` | Labor Day | 1st Monday in September |
+| `columbus` | Columbus Day | 2nd Monday in October |
+| `veterans` | Veterans Day | 11 November |
+| `thanksgiving` | Thanksgiving Day | 4th Thursday in November |
+| `christmas` | Christmas Day | 25 December |
+
+## Germany (`de`)
+
+Scope: **nationwide** holidays. State holidays such as Epiphany, Corpus Christi, or
+Reformation Day are not included.
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `good_friday` | Good Friday | Easter −2 |
+| `easter_monday` | Easter Monday | Easter +1 |
+| `labour_day` | Labour Day | 1 May |
+| `ascension` | Ascension Day | Easter +39 |
+| `whit_monday` | Whit Monday | Easter +50 |
+| `unity` | German Unity Day | 3 October |
+| `christmas` | Christmas Day | 25 December |
+| `second_christmas` | Second Christmas Day | 26 December |
+
+## Spain (`es`)
+
+Scope: **national** holidays. Autonomous-community and local holidays are not included.
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `epiphany` | Epiphany | 6 January |
+| `good_friday` | Good Friday | Easter −2 |
+| `labour_day` | Labour Day | 1 May |
+| `assumption` | Assumption of Mary | 15 August |
+| `national_day` | National Day of Spain | 12 October |
+| `all_saints` | All Saints' Day | 1 November |
+| `constitution` | Constitution Day | 6 December |
+| `immaculate` | Immaculate Conception | 8 December |
+| `christmas` | Christmas Day | 25 December |
+
+## Italy (`it`)
+
+Scope: **national** holidays. Patron-saint and local holidays are not included.
+
+| Key | Label | Rule |
+|---|---|---|
+| `new_year` | New Year's Day | 1 January |
+| `epiphany` | Epiphany | 6 January |
+| `easter_monday` | Easter Monday | Easter +1 |
+| `liberation` | Liberation Day | 25 April |
+| `labour_day` | Labour Day | 1 May |
+| `republic` | Republic Day | 2 June |
+| `assumption` | Assumption of Mary | 15 August |
+| `all_saints` | All Saints' Day | 1 November |
+| `immaculate` | Immaculate Conception | 8 December |
+| `christmas` | Christmas Day | 25 December |
+| `st_stephen` | St Stephen's Day | 26 December |
+
+## Switzerland (`ch`)
+
+Scope: **federal** holidays only. Cantonal and municipal holidays vary widely and are
+not included.
+
+| Key | Label | Rule |
+|---|---|---|
+| `national_day` | Swiss National Day | 1 August |
+
+## Enabling, disabling, and overrides
+
+- All packs are disabled when a project is created; `defaults.holiday_packs` can seed a
+  different list for new projects.
+- Enabling a pack adds its holidays to the calendar and reschedules the Gantt.
+- Disabling one holiday adds its `key` to `disabled_keys` and removes that day. The
+  pack stays enabled.
+- Disabling the whole pack removes all its days but preserves `disabled_keys`; enabling
+  the pack again restores the user's individual choices.
+- Pack data is shared project state once enabled. Collaborators see the same effective
+  days off; each can inspect which rule produced a shaded day.
+- Packs are data only. They never change PERT durations, PERT duration float, or the
+  PERT logical critical path.
+
+## Maintenance
+
+Pack data is reviewed with each release against the cited official source. A pack
+version changes only when its rules change; the project stores pack IDs and disabled
+keys, not copies of the holidays, so a data update applies without a project migration.

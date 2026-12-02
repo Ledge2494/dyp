@@ -1,0 +1,125 @@
+---
+title: Introduction
+slug: /introduction
+sidebar_position: 1
+description: What DYP is, who it serves, and how this specification is organised.
+---
+
+# Introduction
+
+DYP (**Do Your Project**, pronounced "dwipe") is an open desktop project-management
+workbench for teams that work with more than a schedule. It combines the classic
+project-planning toolbox — WBS, OBS, Gantt, PERT, RACI, FMEA — in one application,
+links the artifacts to each other, and lets several people edit the same project at
+the same time without file locking or e-mail ping-pong.
+
+:::info Status
+This site is the **specification** for DYP. The repository is at the scaffolding
+stage: no application code exists yet. Pages here are the source of truth for the
+implementation and are updated as the build progresses.
+:::
+
+## Why another project tool
+
+Microsoft Project and ProjectLibre are strong schedulers, but their centre of gravity
+is the Gantt chart. Other management artifacts usually live in separate files:
+
+- the RACI matrix is maintained in a spreadsheet and drifts from the plan;
+- PERT estimates are a one-off workshop output, disconnected from task durations;
+- FMEA lives in a quality-management silo, with no link back to the work packages it
+  protects;
+- collaboration means sharing a file, copying it, and reconciling changes by hand.
+
+DYP treats these artifacts as **projections of one project model** instead of
+separate documents. A work package knows its WBS parent, its OBS owner, its
+estimates, its risks, its assignments, and its schedule dates. Change one fact and
+every view that depends on it recomputes. The RACI matrix, for example, is derived
+from the WBS and the OBS, with explicit overrides where the derived answer is wrong.
+
+## Three ideas that shape the design
+
+1. **One graph, many views.** Every methodology is a view over a shared graph of
+   project elements. The cross-methodology links (WBS + OBS producing RACI, PERT
+   estimates feeding Gantt durations, FMEA actions becoming work packages) are a
+   first-class feature, not glue code between separate modules.
+2. **Local-first collaboration.** The project document is a CRDT replicated on every
+   client. Editing works offline; reconnecting merges changes automatically. The
+   server is a relay and persistence point, not a gatekeeper for every keystroke.
+3. **Two front ends, one core.** A PySide6 desktop client and an Urwid terminal
+   server share a pure-Python domain core. Business rules — scheduling, derivation,
+   validation, import — exist exactly once.
+
+## Who it is for
+
+| Persona | Primary needs |
+|---|---|
+| Project manager | Plan scope, schedule, responsibilities, and risks in one place; see the impact of a change everywhere |
+| Team member | Find assigned work, update progress, comment, see who is responsible |
+| PMO / methodology lead | Enforce method rules (RACI accountability, FMEA scoring, WBS coding) across projects |
+| Administrator | Run a team server, manage users and projects, back up data, keep it reachable over SSH |
+
+## Documentation map
+
+| Page | What it answers |
+|---|---|
+| [Vision and scope](./specification/vision-and-scope) | Goals, non-goals, personas, principles, open product decisions |
+| [Requirements](./specification/requirements) | Traceable business, functional, technical, and non-functional requirements with acceptance criteria |
+| [Architecture](./specification/architecture) | System structure, deployment modes, module boundaries, architecture decisions |
+| [Diagram platform](./specification/diagram-platform) | Diagram registry and module contract, cross-diagram reads, Graphviz layout inside Qt, extension data, optional plugins |
+| [Domain model](./specification/domain-model) | Entities, relationships, invariants, and their CRDT representation |
+| [Methodology links](./specification/methodology-links) | How WBS, OBS, Gantt, PERT, RACI, and FMEA feed each other |
+| [Localization and notation](./specification/localization) | Locale-specific vocabulary, and the activity-on-node versus activity-on-arrow PERT drawings |
+| [Scheduling](./specification/scheduling) | Gantt and PERT computation: calendars, dependencies, critical path, probabilities |
+| [Collaboration](./specification/collaboration) | CRDT document schema, sync protocol, awareness, offline behaviour, permissions |
+| [API](./specification/api) | REST and WebSocket contract |
+| [Storage](./specification/storage) | SQLite layout, ystore persistence, blob backends, backup and restore |
+| [Desktop client](./specification/client) | PySide6 application structure, views, threading, editing model |
+| [Server and TUI](./specification/server) | Urwid server, CLI modes, SSH and tmux constraints, operations |
+| [Packaging](./specification/packaging) | PyInstaller artefacts for Windows, macOS, and Linux |
+| [Interoperability](./specification/interoperability) | MS Project and ProjectLibre import/export |
+| [Security](./specification/security) | Trust boundaries, controls, import hardening, accepted risks |
+| [Testing](./specification/testing) | Test strategy, fixtures, quality gates |
+| [Roadmap](./specification/roadmap) | Milestones, MVP boundary, risks |
+| [Configuration](./reference/configuration) | `config.toml` keys and environment variables |
+| [CLI](./reference/cli) | Command tree, options, exit codes |
+| [File formats](./reference/file-formats) | Single-file `.dyp` project, JSON snapshot, CSV exports |
+| [Exporting views](./reference/exporting) | Export every diagram and table to PNG/JPEG/WEBP/PDF and tables to XLSX |
+| [Holiday packs](./reference/holiday-packs) | Bundled national holiday data for France, the UK, the US, Germany, Spain, Italy, and Switzerland |
+| [Glossary](./reference/glossary) | Project-management and technical vocabulary |
+
+## Requirement snapshot
+
+The initial brief contains eleven business requirements and fifteen technical ones.
+They are restated with IDs, priorities, and acceptance criteria in
+[Requirements](./specification/requirements); this table is only a map.
+
+| ID | Requirement | Specified in |
+|---|---|---|
+| BR-01 … BR-06 | Support WBS, OBS, Gantt, PERT, RACI, FMEA | [Methodology links](./specification/methodology-links) |
+| BR-07 | Relate methodologies (for example WBS + OBS → RACI) | [Methodology links](./specification/methodology-links) |
+| BR-08 | Collaborative editing | [Collaboration](./specification/collaboration) |
+| BR-09 | Optional import of MS Project / ProjectLibre files | [Interoperability](./specification/interoperability) |
+| BR-10 | Modular diagram platform with Graphviz layout and optional client plugins | [Diagram platform](./specification/diagram-platform) |
+| BR-11 | Export every diagram and table to image/PDF; export tables to XLSX | [Exporting views](./reference/exporting) |
+| TR-01 … TR-15 | Python, client-server, packaging, PySide6, Urwid, cross-platform, FastAPI/WebSocket, pycrdt, SQLite, file/FTP/S3 storage, PyInstaller, Graphviz layout, modular diagram architecture, optional plugins | [Architecture](./specification/architecture), [Diagram platform](./specification/diagram-platform), [Packaging](./specification/packaging) |
+| TR-12 … TR-15 | Graphviz layout, modular diagram architecture, optional client plugin system, image/PDF/XLSX export | [Diagram platform](./specification/diagram-platform), [Exporting views](./reference/exporting) |
+
+## Reading order for implementers
+
+1. [Requirements](./specification/requirements) — the contract and its acceptance
+   criteria.
+2. [Domain model](./specification/domain-model),
+   [Diagram platform](./specification/diagram-platform), and
+   [Methodology links](./specification/methodology-links) — what the data means and
+   how a view is added.
+3. [Scheduling](./specification/scheduling) — the algorithms that turn data into a
+   plan.
+4. [Collaboration](./specification/collaboration) and
+   [Storage](./specification/storage) — how state is shared and kept.
+5. [API](./specification/api), [Client](./specification/client),
+   [Server](./specification/server) — the two front ends.
+6. [Packaging](./specification/packaging), [Security](./specification/security),
+   [Testing](./specification/testing) — delivery constraints.
+
+This documentation uses PlantUML for architecture, class, ER, and sequence diagrams,
+and Mermaid for lightweight flow and state diagrams.

@@ -1,0 +1,384 @@
+---
+title: Diagram platform
+sidebar_position: 3.5
+description: Modular diagram modules, cross-diagram queries, Graphviz layout rendered inside Qt, and optional client plugins.
+---
+
+DYP ships six methodology views, but the shell does not know them by name. Each
+diagram is a **module** registered through one contract, and the desktop client builds
+its navigation, editors, validation, and exports from that registry. A module can be a
+built-in method, a project-specific view, or a plugin-provided method.
+
+The platform has four rules:
+
+1. The project document is the only source of truth. Modules read a frozen snapshot and
+   write through commands; they never open a database or a CRDT document directly.
+2. A module can read every other methodology through a query API. Cross-diagram
+   relations are normal reads, not imports of another view's widgets or models.
+3. Graphviz computes geometry for graph-shaped diagrams. Qt renders that geometry in a
+   `QGraphicsView`; no browser, embedded web view, or separate Graphviz window is used.
+4. Extensions are optional and additive. A missing plugin must not delete its data,
+   block the project, or change the core schedule.
+
+## Layers
+
+```mermaid
+flowchart TB
+  subgraph Core["dyp-core (no Qt, no I/O)"]
+    SNAP["ProjectSnapshot<br/>frozen at revision R"]
+    QUERY["DiagramQuery<br/>read API"]
+    REG["DiagramRegistry"]
+    MOD["DiagramModule<br/>descriptor + build + commands + validate + export"]
+    EDIT["EditPlan<br/>SetField / CreateEntity / DeleteEntity / SetExtension"]
+    LAYOUT["LayoutEngine<br/>Graphviz or fallback"]
+    EXPSPEC["ExportSpec<br/>formats + workbook capability"]
+  end
+
+  subgraph Client["PySide6 client"]
+    HOST["DiagramHost<br/>toolbar + canvas + inspector"]
+    GRAPH["GraphDiagramView<br/>QGraphicsView"]
+    TABLE["TableDiagramView<br/>QTableView"]
+    BUS["SelectionBus"]
+    EXPORT["ExportService<br/>image / PDF / XLSX"]
+    SHELL["MainWindow<br/>tabs from registry"]
+  end
+
+  subgraph External["External process"]
+    DOT["Graphviz dot -Tjson"]
+  end
+
+  SNAP --> QUERY
+  QUERY --> MOD
+  REG --> MOD
+  MOD --> HOST
+  MOD --> EDIT
+  MOD --> LAYOUT
+  MOD --> EXPSPEC
+  HOST --> EXPORT
+  EXPSPEC --> EXPORT
+  LAYOUT --> DOT
+  DOT --> LAYOUT
+  HOST --> GRAPH
+  HOST --> TABLE
+  HOST --> BUS
+  REG --> SHELL
+```
+
+The contract lives in `dyp/diagrams`; the layout adapters live in `dyp/layout`; Qt
+hosts live in `dyp/client/diagrams`. None of these packages contains methodology
+rules: WBS, OBS, Gantt, PERT, RACI, and FMEA are registered modules alongside any
+plugin module.
+
+## Module contract
+
+A module provides a descriptor, a read-only build step, command declarations, and
+validation. Editing is expressed as data, so the shell can apply it consistently.
+
+```python
+@dataclass(frozen=True)
+class DiagramDescriptor:
+    id: str                 # stable, namespaced (for example "dyp.wbs")
+    title: str
+    order: int              # tab order; built-ins use gaps of ten
+    surface: Literal["graph", "table", "timeline"]
+    supports_edit: bool = True
+    icon: str | None = None
+
+@dataclass(frozen=True)
+class DiagramModel:
+    descriptor: DiagramDescriptor
+    nodes: tuple[GraphNode, ...] = ()
+    edges: tuple[GraphEdge, ...] = ()
+    columns: tuple[ColumnSpec, ...] = ()
+    rows: tuple[RowSpec, ...] = ()
+    empty_message: str | None = None
+
+@dataclass(frozen=True)
+class ExportSpec:
+    formats: tuple[str, ...] = ("png", "jpeg", "webp", "pdf")
+    workbook: bool = False          # true for table surfaces
+    full_content: bool = True       # visual exports can render the whole extent
+
+class DiagramModule(Protocol):
+    descriptor: DiagramDescriptor
+    export_spec: ExportSpec
+
+    def build(self, context: DiagramContext) -> DiagramModel: ...
+    def commands(self, context: DiagramContext) -> Sequence[CommandSpec]: ...
+    def apply(self, command: CommandCall, context: DiagramContext) -> EditPlan: ...
+    def validate(self, context: DiagramContext) -> Sequence[Issue]: ...
+```
+
+`DiagramContext` carries the frozen `snapshot`, a `DiagramQuery`, the current
+`selection`, project settings, the active user's capabilities, and a read-only flag.
+It does not expose the `Y.Doc`, the Qt application, or a network client.
+
+### Registry and shell
+
+`DiagramRegistry` is populated at startup:
+
+- Built-in modules register from `dyp.client.diagrams.builtin` through the same API as
+  plugins.
+- The registry rejects duplicate module IDs and IDs that do not match the namespaced
+  pattern. A plugin failure is logged and skipped; it cannot prevent the client from
+  starting.
+- `MainWindow` creates tabs from `registry.modules()` ordered by `descriptor.order`,
+  then `title`, then `id`. There is no static list of six view classes.
+- `DiagramHost` builds a toolbar from the module's commands, a canvas from the
+  descriptor's surface, and a shared inspector for the selected entity.
+- `SelectionBus` publishes `(kind, id)` pairs. A module subscribes to the kinds it
+  understands instead of wiring signals to concrete widgets.
+
+Adding a diagram therefore means: implement a module, register it, and optionally add a
+plugin manifest. It does not mean editing the main window, the project controller, or
+the save path.
+
+## Cross-diagram reads
+
+Every module receives the same immutable snapshot and the same query object. The
+snapshot is built once per revision; derived data is computed by the core and is never
+read from the document.
+
+| Query | Returns | Typical consumer |
+|---|---|---|
+| `items()` / `item(id)` | WBS entities, parent pointers, durations, constraints | WBS, Gantt, PERT, FMEA |
+| `org_units()` / `members()` | OBS tree, managers, active members | OBS, RACI |
+| `dependencies()` | Typed edges with lag | Gantt, PERT, link map |
+| `assignments()` | Explicit and imported R/A/C/I assignments | RACI, Gantt overlap check |
+| `failure_modes()` | FMEA records and promotion links | FMEA, WBS |
+| `schedule()` | Earliest/latest dates, float, critical flag, overlaps; never used by PERT | Gantt, integrity |
+| `pert()` | Expected durations, duration float, logical critical path; no dates | PERT, Gantt when PERT durations are active |
+| `raci()` | Resolved roles with provenance | RACI, Gantt, plugin reports |
+| `extensions(namespace)` | Plugin-owned records | Plugin modules |
+
+Examples of cross-diagram behaviour:
+
+- RACI resolves WBS work packages and OBS units; it does not read the WBS widget.
+- The Gantt asks the resolved RACI result for R holders before applying the overlap
+  policy.
+- A plugin "stakeholder matrix" can read `items()` and `members()` and render a table
+  without knowing how either built-in view is implemented.
+- The link map reads dependencies, assignments, and failure-mode promotion links to draw
+  one cross-method graph.
+
+Modules must not import one another. A module may depend on `dyp.diagrams`, the core
+query types, and its own package only.
+
+## Editing and saving
+
+A command is a small, validated request. The module turns it into an `EditPlan`; the
+client applies the plan to the live document in one CRDT transaction.
+
+```text
+CommandSpec: id, label, target kind, argument schema, enabled predicate
+EditPlan:    SetField | CreateEntity | DeleteEntity | SetExtension
+```
+
+- `ProjectController` validates the plan against the current snapshot, applies it in
+  one transaction, records the local undo entry, and publishes one revision.
+- A module cannot write fields outside its declared target or bypass core invariants.
+- Creating a diagram entity is the same operation for a built-in and for a plugin:
+  a UUIDv7 ID, a namespaced record type, and a normal document transaction.
+- There is no per-view save button. The project document and the single-file `.dyp`
+  export are the persistence boundary.
+- A command that needs a dialog supplies a Qt editor in the client package; the core
+  module only describes the fields and validation.
+
+### New data from a new method
+
+A new method has two storage choices:
+
+- **Core entities** when the data participates in scheduling, RACI, or another core
+  derivation. This requires a schema change, a version bump, and core tests.
+- **Extension namespace** for plugin-specific data that the core does not interpret.
+  This is the default for plugins and requires no server or schema change.
+
+## Export contract
+
+Every **core** module declares an `ExportSpec` and provides an exporter for every output
+its surface supports; plugins may declare a subset. The shell turns the spec into one
+**Export** action in the diagram toolbar and the `File > Export > View…` menu. The module does not implement
+a file dialog, write files, or choose a destination.
+
+| Export surface | Generic renderer | Output |
+|---|---|---|
+| Graph / timeline / tree chart | `QGraphicsScene` rendered offscreen | PNG, JPEG, WEBP, PDF |
+| Table / tree table | Qt item model rendered or paginated | PNG, JPEG, WEBP, PDF, XLSX |
+| Custom visual | Module may supply `render_export(painter, rect)` | Declared formats only |
+
+- The generic exporters render the **full content extent**, not the visible viewport;
+  table exports apply the chosen `Current view` or `Full content` scope.
+- A table module sets `workbook=True`; the shell then offers `.xlsx`. A graph module
+  can add `workbook` only if it has a tabular projection, which is not the default.
+- A **plugin** may narrow `formats`, for example to omit PDF when a custom visual cannot
+  be drawn into a vector target. A core module may not disable an output its surface
+  supports. Unsupported options are disabled with a reason.
+- Exports use the same frozen snapshot revision as the view. A module cannot read the
+  live document, another tab, or a network client during export.
+- A custom renderer runs in the client process and is subject to the same untrusted-
+  output rules as the built-ins: sanitize spreadsheet strings, never create hyperlinks,
+  and never include credentials.
+- Image/PDF rendering and workbook generation run off the UI thread with progress and
+  cancellation. A cancelled export leaves no partial file.
+
+See [Exporting views](../reference/exporting) for the file dialog, limits, file naming,
+and per-format details.
+
+## Graphviz layout inside Qt
+
+Graph-shaped modules do not implement their own force-directed or layered algorithm.
+They build a deterministic DOT graph, send it to Graphviz, and render the returned
+geometry with Qt graphics items.
+
+```mermaid
+sequenceDiagram
+  participant M as DiagramModule
+  participant E as LayoutEngine
+  participant D as dot -Tjson
+  participant S as QGraphicsScene
+
+  M->>E: DiagramModel (nodes, edges, options)
+  E->>E: deterministic DOT, cache key
+  E->>D: DOT on stdin
+  D-->>E: JSON geometry (bb, objects, edges)
+  E-->>M: LayoutResult at revision R
+  M->>S: create nodes, labels, arrowheads
+  Note over S: stale result discarded if revision changed
+```
+
+### Geometry contract
+
+- Invoke `dot -Tjson` with the DOT source on standard input. Do not pass user text as a
+  command line, a file path, or a shell fragment.
+- Read the graph `bb`, each object's `pos`, `width`, and `height`, and each edge's
+  `points` and arrow endpoint. Graphviz units are inches at 72 points per inch; convert
+  to scene units and invert the y axis.
+- Draw node shapes, labels, and arrowheads in Qt. Do not embed SVG, HTML, or a web
+  engine. The Graphviz process only supplies geometry, never a window.
+- Escape labels in DOT; layout receives IDs and geometry, not executable content.
+- Run the layout in a worker thread. A result is accepted only for the revision and
+  graph hash that requested it; a newer edit discards it.
+- Cache by `(graph_hash, layout_engine_version, options)`. Switching tabs or reopening
+  an unchanged graph reuses geometry; changing a label that does not affect geometry
+  may reuse the layout and repaint text.
+- Enforce `layout.timeout_ms` and `layout.max_nodes`. On timeout, a missing executable,
+  a non-zero exit, or malformed JSON, fall back to the deterministic layered layout and
+  show a dismissible banner. Editing and saving continue; the fallback is a rendering
+  degradation, not a project error.
+
+### Which modules use it
+
+| Module | Surface | Layout |
+|---|---|---|
+| WBS | Tree + graph | Tree is the editable default; **Chart** is a read-only Graphviz tree |
+| OBS | Tree + graph | Same tree/chart split as WBS |
+| Gantt | Timeline | Calendar timeline, not Graphviz |
+| PERT | Graph | Graphviz for AON and AOA; event/dummy derivation stays in the PERT module |
+| RACI | Table | Table; no graph layout |
+| FMEA | Table | Table; no graph layout |
+| Link map | Graph | Graphviz over items, dependencies, assignments, and promotion links |
+| Plugin graph | Graph | Same layout engine and `GraphDiagramView` |
+
+The Gantt remains a custom virtualized timeline because a generic graph layout cannot
+express a calendar axis, bars, and baselines. RACI and FMEA remain tables because
+sorting and inline editing are their primary operations. Graphviz is the standard for
+node-and-edge diagrams, not a universal renderer.
+
+### Performance and failure behaviour
+
+- Target: a 2,000-node / 4,000-edge diagram lays out in under 2 seconds on the
+  reference machine; larger graphs show a progress state and can be filtered.
+- The UI thread never waits on `dot`. A slow layout is cancelled by generation token;
+  the process is terminated after the timeout.
+- One layout failure is isolated to its tab. The rest of the project, the schedule,
+  and the save path remain usable.
+- `dyp server doctor` and the client diagnostics report the resolved Graphviz
+  executable, version, and whether the bundled runtime is being used.
+
+## Extension data
+
+The document gains one optional top-level CRDT collection, `extensions`, next to
+`items`, `org_units`, and the other core collections. It is a `Y.Map` keyed by
+namespace; a namespace is a reverse-DNS or vendor ID agreed by the plugin.
+
+```text
+extensions
+  acme.risk
+    schema_version: 2
+    records
+      <uuid>: { title, score, owner_id, ... }
+```
+
+- Values are JSON-compatible scalars, arrays, and maps. Records use UUIDv7 IDs and
+  scalar fields so two clients editing different fields converge predictably.
+- The core and server treat extension records as opaque. They are included in the
+  snapshot, the JSON document, and the single-file `.dyp`; they are never interpreted
+  by scheduling or RACI.
+- Unknown namespaces are preserved on load, save, merge, and export. MSPDI and CSV do
+  not carry them; the export report names what was omitted.
+- A plugin that adds core-affecting data must request a core schema change instead of
+  hiding it in an extension.
+- Extension data counts against the project document limit. Servers do not execute
+  plugin code and do not validate extension semantics beyond size and structure.
+
+## Optional plugin system
+
+Plugins are a **Should** capability for 1.0 and are disabled by default. The built-in
+modules are the reference implementation of the same interface; a plugin is not a
+second architecture.
+
+### Manifest and loading
+
+```toml
+# <plugins.dir>/acme-risk/plugin.toml
+[plugin]
+id = "acme.risk"
+name = "Acme risk register"
+version = "1.2.0"
+api_version = 1
+entry = "acme_risk.plugin:register"
+scope = "client"
+
+[plugin.permissions]
+read = ["items", "members", "schedule"]
+write = ["extensions:acme.risk"]
+```
+
+- The client scans `plugins.dir` at startup, reads `plugin.toml`, checks
+  `api_version`, checks the allowlist, and imports the entry module.
+- `register(api)` receives a narrow API object: register a `DiagramModule` or a
+  `DiagramEnhancer`, read the query types, and declare commands. It does not receive the
+  main window, the document, the network client, or a filesystem API from the host. This
+  is an API boundary, not a sandbox: as Python code in the client process it can still
+  import modules, which is why plugins are trusted and allowlisted.
+- A `DiagramEnhancer` can add decorations, extra commands, validation, or inspector
+  sections to an existing module. It cannot replace core validation or write outside
+  its declared permissions.
+- Plugins are client-only. The server, TUI, CLI, and importers never load plugin code;
+  they preserve extension data opaquely.
+- A plugin that fails to import, has the wrong API version, or is not allowlisted is
+  skipped with a diagnostic. The project opens, the missing namespace is listed in the
+  Extensions inspector, and no data is deleted.
+
+### Trust and safety
+
+Plugins execute arbitrary Python in the client process. They are therefore opt-in,
+explicitly allowlisted, and never auto-installed from a project file. A project cannot
+cause a plugin to load. Administrators can disable the plugin directory entirely with
+`plugins.enabled = false`; the default is disabled until a user adds a trusted plugin.
+
+Plugin code runs with the user's permissions, so documentation and distribution must
+say so plainly. The security model does not claim sandboxing. Missing plugins preserve
+data; malicious plugins are outside the trusted computing base.
+
+## Relationships to the rest of the spec
+
+- [Architecture](./architecture) records the decisions and package boundaries.
+- [Desktop client](./client) describes the Qt hosts and the main-window registry.
+- [Requirements](./requirements) contains `BR-10`, `FR-DIAGRAM-*`, and
+  `AC-DIAGRAM-*`.
+- [Configuration](../reference/configuration) defines the `layout` and `plugins`
+  settings.
+- [File formats](../reference/file-formats) defines the `extensions` document member.
+- [Testing](./testing) covers layout determinism, fallback, plugin isolation, and
+  extension round-trips.

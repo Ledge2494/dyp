@@ -1,0 +1,282 @@
+---
+title: Interoperability
+sidebar_position: 13
+description: MSPDI import and export mapping, ProjectLibre workflow, hardening against hostile files, and fidelity limits.
+---
+
+# Interoperability
+
+DYP imports Microsoft Project XML (MSPDI) and DYP's own formats, and exports MSPDI,
+JSON, CSV, and single-file `.dyp` projects. MSPDI is the interchange format produced
+by both Microsoft Project and ProjectLibre. Native `.mpp` parsing is deliberately out
+of scope for 1.0.
+
+## Supported formats
+
+| Format | Import | Export | Fidelity |
+|---|---|---|---|
+| MSPDI XML | Yes | Yes | Plan structure, dates, dependencies, assignments as R; methodology data lost |
+| DYP JSON | Yes | Yes | Full model |
+| `.dyp` project | Yes | Yes | Full model plus attachments in one SQLite file |
+| CSV | No | Yes | Report-friendly flat tables |
+| `.mpp` / `.mpt` | No | No | Use MS Project or ProjectLibre to export MSPDI |
+| `.pod` (ProjectLibre) | No | No | Export MSPDI from ProjectLibre |
+
+CSV import is not offered because a flat file cannot reliably express hierarchy,
+dependency types, and composite keys; a half-imported plan is worse than a clear
+"export to MSPDI" instruction.
+
+## MSPDI mapping
+
+MSPDI is XML in the namespace `http://schemas.microsoft.com/project`. Element names
+below omit the namespace.
+
+### Project and calendar
+
+| MSPDI | DYP | Notes |
+|---|---|---|
+| `Name` | `project.name` | Required; empty becomes "Imported project" |
+| `Title`, `Subject`, `Notes` | `project.description` | Concatenated, with labels |
+| `CurrencyCode` | `project.currency` | ISO 4217; unknown codes fall back with a warning |
+| `MinutesPerDay` | `calendar.hours_per_day` | Default 480 minutes; non-multiples of 60 rounded with a warning |
+| `StartDate` | Project start for scheduling | Date only; time of day ignored |
+| `FinishDate` | Ignored | DYP computes the finish |
+| `CalendarUID` | Selected calendar | Only the project calendar is imported |
+| `DefaultStartTime`, `DefaultFinishTime` | Ignored | Reported as unsupported |
+| `MinutesPerWeek`, `DaysPerMonth` | Ignored | Derived where needed |
+
+### Tasks
+
+| MSPDI | DYP | Notes |
+|---|---|---|
+| `UID` | Import key | Remapped to a new UUIDv7 on import |
+| `Name` | `name` | Empty names become "Untitled item" with a warning |
+| `Notes` | `description` | Plain text |
+| `OutlineLevel` | Tree depth | Levels are normalised so the minimum depth becomes 1; parents are rebuilt in document order |
+| `Summary` = 1 | `ItemKind.summary` | Must have children after import; empty summaries become work packages with a warning |
+| `Milestone` = 1 | `ItemKind.milestone` | Duration forced to zero |
+| otherwise | `ItemKind.work_package` | |
+| `Duration` | `duration_working_days` | ISO 8601 duration such as `PT24H0M0S`, converted with `MinutesPerDay`; rounded to whole days |
+| `Start`, `Finish` | Not stored as authority | The scheduler recomputes; see "Preserving dates" |
+| `PercentComplete` | `percent_complete` | Rounded to an integer and clamped |
+| `ActualStart`, `ActualFinish` | `actual_start`, `actual_finish` | Date only |
+| `ConstraintType`, `ConstraintDate` | Constraint | Mapped per the table below |
+| `PredecessorLink` | `Dependency` | See below |
+| `Work` | `effort_minutes` | Used when no assignment work is available; warning on conflict |
+| `Cost` | `cost_minor` | Converted using the currency exponent; warning if fractional minor units |
+| `IsNull` = 1 | Skipped | |
+| `Type` | Ignored | Fixed-duration/fixed-work semantics are not modelled |
+| `Recurring` = 1 | Unsupported | Task imported as a normal task with a warning |
+| `ExtendedAttribute` | `extensions` | Text values preserved verbatim; typed values stringified |
+
+Constraint mapping:
+
+| MSPDI `ConstraintType` | DYP |
+|---|---|
+| 0 As soon as possible | ASAP |
+| 1 As late as possible | Imported as ASAP with a warning |
+| 2 Must start on | MSO |
+| 3 Must finish on | MFO |
+| 4 Start no earlier than | SNET |
+| 5 Start no later than | Imported as a warning only |
+| 6 Finish no earlier than | FNET |
+| 7 Finish no later than | FNLT |
+
+### Predecessor links
+
+| MSPDI | DYP |
+|---|---|
+| `PredecessorUID` | Looked up in the UID map; missing UIDs abort the import with a report |
+| `Type` 0, 1, 2, 3 | FF, FS, SF, SS respectively (MSPDI ordering) |
+| `LinkLag` | Tenths of a minute; converted to working days with `MinutesPerDay` |
+| `LagFormat` | Used for validation and warnings; elapsed and percentage formats are approximated |
+
+The type ordering is a classic source of bugs; it is covered by fixtures exported from
+both MS Project and ProjectLibre.
+
+### Resources and assignments
+
+| MSPDI | DYP | Notes |
+|---|---|---|
+| `Resource.UID`, `Name` | `Member` | Work resources become members |
+| `Resource.EmailAddress` | `member.email` | Optional |
+| `Resource.Group` | OBS unit | Units created by group name when `create_obs_from_groups` is true |
+| `Resource.Type` | Work only | Material and cost resources are reported as unsupported |
+| `Resource.MaxUnits` | Ignored | Reported; allocation is taken from assignments |
+| `Assignment.TaskUID`, `ResourceUID` | `Assignment` | New deterministic key from remapped IDs |
+| `Assignment.Units` | `allocation_pct` | Fraction times 100, rounded |
+| `Assignment.Work` | `effort_minutes` | Summed per item |
+| Assignment role | R | MSPDI has no RACI; A is derived from the OBS, C and I are not created |
+
+Because MSPDI has no OBS, imported projects usually have **no accountable member**.
+DYP creates units from resource groups where possible, reports rows without A, and
+offers "assign accountable" during the import review. It never guesses a manager.
+
+Imported assignments are explicit `R` rows and therefore participate in the
+responsibility-overlap check like any other responsible assignment. The importer never
+chooses an overlap policy, never inserts sequencing dependencies, and never shifts
+imported dates to avoid an overlap; it leaves the project policy untouched. A new
+project normally starts at `ask`, so the first Gantt generation after import prompts if
+conflicts exist. Headless imports do not prompt.
+
+### Calendars
+
+- `WeekDay`/`DayWorking` produce the working weekday set and weekend days.
+- `WorkingTimes` are summed to hours per day; split shifts and non-contiguous working
+  time are approximated with a warning.
+- `Exceptions` with a non-working day become one-off `days_off` entries. They are not
+  converted into recurring rules, and no holiday pack is enabled by an import. The
+  import report lists every imported day off.
+- Partial-day exceptions are warned and ignored.
+- Base calendar inheritance is resolved for the project calendar; resource-specific
+  calendars are not imported (DYP has one calendar per project in 1.0).
+
+### Not imported
+
+Baselines (reported, no data), resource rates and cost rate tables, earned value
+fields, leveling results, custom views, filters, groups, tables, VBA, project
+versions, and task calendars. Every skipped family appears in the import report with
+a count; nothing is silently discarded.
+
+## Preserving dates
+
+DYP derives planned dates from duration, dependencies, calendar, and constraints. MS
+Project files often contain dates produced by leveling or manual edits that the
+network alone will not reproduce.
+
+- Default: import dependencies and durations, recompute, and report items whose
+  recomputed start or finish differs by more than one working day.
+- Option `preserve_dates=true`: for each such item, add a start-no-earlier-than
+  constraint at the imported start date. This keeps the plan close but adds
+  constraints that the user must review.
+- The import report lists every added constraint. DYP never writes dates directly to
+  bypass scheduling.
+
+## Import pipeline
+
+```mermaid
+flowchart LR
+  FILE["Uploaded file"] --> DETECT{"Detect format"}
+  DETECT -->|"MSPDI XML"| XML["Hardened XML parse"]
+  DETECT -->|".dyp"| DYP["Read-only SQLite<br/>project validation"]
+  DETECT -->|"JSON"| JSN["JSON parse"]
+  XML --> MAP["Map to staged model"]
+  DYP --> MAP
+  JSN --> MAP
+  MAP --> VALID["Validate invariants"]
+  VALID -->|"errors"| REPORT["Abort with report"]
+  VALID -->|"warnings only"| APPLY["Apply CRDT transaction or create project"]
+  APPLY --> SCHED["Recompute schedule and derivations"]
+  SCHED --> DONE["Report: counts, warnings, unsupported"]
+```
+
+- **Default mode** creates a new project. Import from the project list always uses this
+  mode.
+- **Merge mode** appends the imported root under a chosen parent in an existing
+  project, remapping all IDs and composite keys. It is available to editors and
+  requires confirmation.
+- Import is atomic: a parse or validation error leaves the project unchanged. The
+  server records the attempt in `imports` with the report.
+- Imported members are matched by email when possible, otherwise created. Duplicate
+  member names are allowed; matching by name alone would merge different people.
+
+## Export
+
+| Target | Contents |
+|---|---|
+| MSPDI | Project name and currency, calendar approximation, outline tasks, durations, constraints, dependencies, resources, assignments as R |
+| JSON | Full project document in the [File formats](../reference/file-formats) JSON shape |
+| CSV | WBS table, RACI table, and FMEA table as three sections or three files |
+| `.dyp` | One SQLite database: manifest, full document, attachments, and hashes |
+
+MSPDI export assigns integer UIDs in outline order, writes ISO 8601 durations, and
+emits `PredecessorLink` with the reverse type mapping. It cannot express:
+
+- OBS structure and managers,
+- derived versus explicit RACI, C and I roles,
+- PERT estimates,
+- FMEA data,
+- comments,
+- baselines,
+- module/plugin `extensions` namespaces,
+- audit information.
+
+JSON and `.dyp` preserve every extension namespace; MSPDI and CSV do not. The export
+dialog states these limitations, names omitted extension namespaces, and recommends
+JSON or `.dyp` for backup. Imports never create extension data and never choose a
+plugin; imported assignments simply participate in the normal overlap policy.
+Round-trip tests assert that hierarchy, durations, dependency types and lags, member
+names, and R assignments survive `export -> import`; they do not claim full fidelity.
+
+## File hardening
+
+Imported files are untrusted.
+
+### XML
+
+- Parse with `lxml` configured with `resolve_entities=False`, `no_network=True`,
+  `load_dtd=False`, `huge_tree=False`, and no recovery.
+- Reject documents containing a `DOCTYPE` declaration before parsing.
+- Limits: 20 MiB input, depth 100, 500,000 elements, 1 MiB of text per element, 10,000
+  attributes per element.
+- Disallow processing instructions that reference external resources.
+- Tests include billion-laughs, external entity, XInclude, and deeply nested documents.
+
+### Project files
+
+- Open with `mode=ro&immutable=1`, `PRAGMA query_only=ON`,
+  `PRAGMA trusted_schema=OFF`, and no extensions. Never copy or extract the file's
+  contents using names supplied by it.
+- Reject a file whose `application_id`, `user_version`, or `format` is not DYP's.
+- Run `PRAGMA integrity_check`; verify the single manifest and document rows, the
+  document SHA-256, and every attachment BLOB hash and size.
+- Limits: 2 GiB per file, 1.5 GiB total attachments, 10,000 attachments, 100 MiB per attachment. No
+  decompression exists, so extraction and compression-bomb attacks do not apply.
+- Reject missing attachments and any mismatch between the manifest counts and table
+  contents.
+- Attachments are verified on read and never executed.
+
+### General
+
+- Reject files whose declared type disagrees with their content.
+- Imports run with the same resource limits as uploads; a slow parse cannot starve the
+  event loop because parsing runs in a worker.
+- Errors return a stable code and a human-readable report, never a traceback.
+
+## ProjectLibre workflow
+
+ProjectLibre can open `.mpp` files and export MSPDI XML. The documented workflow is:
+
+1. Open the file in ProjectLibre.
+2. Choose **File → Export → Microsoft Project XML**.
+3. Import the XML into DYP.
+
+This avoids a proprietary binary parser while keeping a supported path for `.mpp`
+users. A future release may integrate MPXJ through an optional Java bridge; that adds
+a JRE dependency and a subprocess boundary, so it is not in 1.0.
+
+## Why not parse `.mpp` directly
+
+`.mpp` is an OLE compound document whose internal streams are undocumented and vary by
+MS Project version. Reverse-engineered parsers are incomplete and break on new
+versions. A wrong parse silently corrupts a plan, which is worse than refusing the
+file. DYP therefore refuses `.mpp` with a clear message and a link to the ProjectLibre
+workflow.
+
+## Fixtures and tests
+
+- Golden MSPDI files exported from MS Project 2016/2019/2021 and ProjectLibre 1.9.x
+  cover summaries, milestones, all four dependency types, lags, constraints,
+  calendars with holidays, resources, and assignments.
+- Hostile fixtures cover XXE, billion laughs, malformed SQLite headers, wrong
+  application IDs, oversized BLOBs, hash mismatches, orphan attachments, and malformed
+  durations.
+- Round-trip tests compare the staged model before and after export/import.
+- Import tests assert the exact warning and unsupported counts, so silent mapping
+  changes fail CI.
+
+## Related requirements
+
+- `IO-01` to `IO-04` in [Requirements](./requirements)
+- Acceptance criterion `AC-IO-01`
+- Project-file layout in [File formats](../reference/file-formats)

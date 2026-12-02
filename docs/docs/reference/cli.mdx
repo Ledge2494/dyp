@@ -1,0 +1,229 @@
+---
+title: CLI
+sidebar_position: 2
+description: Command tree, options, server administration commands, examples, exit codes, and TUI keys.
+---
+
+# CLI
+
+Every executable exposes the same command tree. The combined `dyp` binary dispatches
+on the first argument, while the split binaries behave as if the subcommand were
+already given.
+
+```text
+dyp [global options] client [options]
+dyp [global options] server <subcommand> [options]
+dyp-server <subcommand> [options]      # same as dyp server ...
+dyp-client [options]                   # same as dyp client ...
+```
+
+## Global options
+
+| Option | Description |
+|---|---|
+| `--config PATH` | Use this configuration file instead of the platform default. |
+| `--version` | Print version and exit. |
+| `--help` | Print help and exit. |
+| `--log-level LEVEL` | Override `logging.level` for this run. |
+
+Global options must appear before the subcommand. `--version` prints a single line;
+`dyp version --json` prints structured build information.
+
+## Client
+
+```bash
+dyp client
+dyp client --server https://dyp.example.com
+dyp client --project 0192f3a1-7c2e-7a4b-9d3e-1b2c3d4e5f60
+dyp client --offline
+```
+
+| Option | Description |
+|---|---|
+| `--server URL` | Server to connect to. Defaults to the configured embedded server or the last used URL. |
+| `--project ID` | Open a project directly after login. |
+| `--offline` | Start without a server, using local project copies only. |
+| `--no-splash` | Skip the splash screen. |
+| `--smoke-test-layout` | Headless diagnostic: build a fixture graph through the packaged Graphviz runtime, render it in a `QGraphicsScene`, print the engine/version, and exit. Used by packaging CI; pair with `QT_QPA_PLATFORM=offscreen`. |
+| `--smoke-test-export` | Headless diagnostic: write PNG, JPEG, WEBP, PDF, and XLSX fixtures to a temporary directory, reopen them, and exit. Fails if a Qt image writer or `openpyxl` is missing. Used by packaging CI. |
+
+The client is a GUI application. On a machine without a display it exits with code
+`2` and a message pointing at `dyp server serve --no-tui`.
+
+## Server
+
+### serve
+
+```bash
+dyp server serve
+dyp server serve --host 0.0.0.0 --port 8787
+dyp server serve --no-tui
+dyp server serve --data-dir /srv/dyp
+```
+
+| Option | Description |
+|---|---|
+| `--host ADDR` | Bind address; overrides `server.host`. |
+| `--port N` | Port; overrides `server.port`. |
+| `--data-dir PATH` | Data directory; overrides `storage.data_dir`. |
+| `--no-tui` | Run headless; no terminal UI. Implied when stdout is not a TTY. |
+| `--log-level LEVEL` | Override the configured level. |
+
+The TUI starts only when stdout is a terminal. In `tmux`, over SSH, and under
+systemd the behaviour is the same: a TTY gets the TUI, a pipe gets headless mode.
+
+### user
+
+```bash
+dyp server user add alice --admin
+dyp server user add bob
+dyp server user list
+dyp server user passwd bob
+dyp server user disable bob
+dyp server user enable bob
+dyp server user delete bob --yes
+```
+
+| Command | Description |
+|---|---|
+| `add NAME [--admin]` | Create a local account; prompts for a password twice. |
+| `list` | List accounts with role, status, and last login. |
+| `passwd NAME` | Change a password and revoke the account's sessions. |
+| `disable NAME` / `enable NAME` | Block or restore login without deleting data. |
+| `delete NAME --yes` | Delete the account; projects it owns must be reassigned first. |
+
+Passwords can be supplied with `--password-stdin` for automation. There is no
+`--password` flag: command lines leak through process lists and shell history.
+
+### project
+
+```bash
+dyp server project list
+dyp server project list --owner alice --json
+dyp server project export 0192f3a1-7c2e-7a4b-9d3e-1b2c3d4e5f60 --format dyp --out plan.dyp
+dyp server project import plan.dyp --owner alice --name "Migration"
+dyp server project verify plan.dyp
+dyp server project delete 0192f3a1-7c2e-7a4b-9d3e-1b2c3d4e5f60 --yes
+```
+
+| Command | Description |
+|---|---|
+| `list [--owner NAME] [--json]` | List projects with item counts and last modification. |
+| `export ID --format F --out PATH` | Export `json`, `dyp`, `mspdi`, or `csv` (CSV exports the active table only). `dyp` is one SQLite file. |
+| `import PATH --owner NAME [--name NAME]` | Import MSPDI, JSON, or a single-file `.dyp`; prints the import report. |
+| `verify PATH` | Check a `.dyp` container's integrity, manifest, and hashes without importing it. |
+| `delete ID --yes` | Permanently delete a project after a typed confirmation. |
+
+MSPDI and JSON imports run synchronously; 20 MiB is the practical limit. A `.dyp`
+project file is streamed and validated up to `storage.max_project_file_bytes` (2 GiB).
+The report lists warnings and unsupported elements and is written to the log as well.
+
+### backup
+
+```bash
+dyp server backup create
+dyp server backup list
+dyp server backup verify backups/dyp-2026-11-22T10-00-00Z.tar.zst
+dyp server backup restore backups/dyp-2026-11-22T10-00-00Z.tar.zst --yes
+```
+
+| Command | Description |
+|---|---|
+| `create [--out DIR]` | Consistent backup of the metadata database and all project stores. |
+| `list` | List local backups with size and checksum status. |
+| `verify PATH` | Check backup members and checksums without restoring. |
+| `restore PATH --yes` | Stop the server, move the data directory aside, restore, and exit. |
+
+Restore requires the server to be stopped; the command checks `server.lock` first.
+
+### config
+
+```bash
+dyp server config path
+dyp server config show
+dyp server config show --json
+dyp server config validate
+dyp server config init
+```
+
+See [Configuration](./configuration) for keys and precedence.
+
+### doctor
+
+```bash
+dyp server doctor
+dyp server doctor --json
+```
+
+Checks the data directory, permissions, free space, database integrity, migrations,
+blob backend reachability, port availability, clock skew, and TLS assumptions. It
+prints a pass/fail table and exits `1` if any check fails. It never modifies data.
+
+### version
+
+```bash
+dyp server version
+dyp server version --json
+```
+
+Prints application version, Python version, platform, and protocol version.
+
+## Working with the TUI
+
+The TUI is keyboard-first and safe over SSH. Keys are case-sensitive.
+
+| Key | Action |
+|---|---|
+| `q` | Quit; asks for confirmation when a job is running. |
+| `?` | Help overlay with the keys for the current tab. |
+| `Tab` / `Shift-Tab` | Next / previous pane or tab. |
+| `Up` / `Down` | Move selection. |
+| `Enter` | Open the selected item. |
+| `Esc` | Close a dialog or overlay. |
+| `/` | Filter the current list. |
+| `r` | Refresh the current view. |
+| `d` | Open details for the selected row. |
+| `l` | Jump to logs. |
+| `Ctrl-C` | Cancel the current dialog, then quit. |
+
+The TUI never requires a mouse, never uses OSC clipboard sequences, and renders
+correctly at 80×24 with 16 colors. See [Server](../specification/server) for the
+layout and terminal constraints.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | Runtime failure: unreachable server, failed check, aborted operation. |
+| `2` | Usage error: unknown command or option, invalid configuration, no display. |
+
+Errors are written to stderr. With `--json`, the error object is written to stdout:
+
+```json
+{"error": {"code": "config_invalid", "message": "server.port must be 1-65535", "request_id": null}}
+```
+
+## Scripting
+
+- Lists support `--json`; fields are stable within a major version.
+- Commands that need confirmation accept `--yes`; they still refuse destructive
+  actions on a running server.
+- `--password-stdin` reads one line from stdin and is the only non-interactive way to
+  supply a password.
+- Progress and human messages go to stderr when `--json` is used, keeping stdout
+  parseable.
+- Timeouts: none by default for local commands; network checks use 10 seconds.
+
+## Stability
+
+Command names, flags, and JSON fields are part of the 1.0 compatibility promise.
+Adding a flag is a minor change; removing or renaming one requires a major version.
+The TUI layout and key bindings may change in a minor release, but `q`, `?`, `Tab`,
+and `Ctrl-C` will keep their meanings.
+
+## Related documents
+
+- [Configuration](./configuration)
+- [File formats](./file-formats)
+- [Server modes and deployment](../specification/server)

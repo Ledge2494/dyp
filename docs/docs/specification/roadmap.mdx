@@ -1,0 +1,254 @@
+---
+title: Roadmap
+sidebar_position: 16
+description: Delivery milestones, MVP scope, the first vertical slice, risks, and post-1.0 candidates.
+---
+
+# Roadmap
+
+The roadmap is organized around **usable vertical slices**, not around completing one
+layer at a time. Each milestone ends with something a person can open and use, and each
+one retires a major technical risk.
+
+Durations are indicative for a small team (two to four engineers). They assume the
+architecture decisions in this specification hold.
+
+```mermaid
+gantt
+  title DYP delivery plan (illustrative)
+  dateFormat YYYY-MM-DD
+  axisFormat %b %Y
+
+  section Foundations
+  Tooling, CI, skeleton                 :m0a, 2026-12-01, 21d
+  Core model and scheduler spike        :m0b, after m0a, 28d
+  CRDT, diagram, and MSPDI spikes       :m0c, after m0a, 21d
+
+  section Single user
+  WBS, OBS, Gantt, RACI views           :m1a, after m0b, 35d
+  Local persistence and editing         :m1b, after m1a, 21d
+  Single-user preview                   :milestone, after m1b, 0d
+
+  section Collaboration
+  Server, auth, projects API            :m2a, after m1b, 28d
+  Rooms, presence, comments, offline    :m2b, after m2a, 28d
+  Team beta                             :milestone, after m2b, 0d
+
+  section Methods
+  PERT, FMEA, links, exports            :m3a, after m2b, 35d
+  Feature complete                      :milestone, after m3a, 0d
+
+  section Distribution
+  MSPDI import, FTP and S3              :m4a, after m3a, 28d
+  Packaging, signing, TUI polish        :m4b, after m4a, 21d
+  Release candidate                     :milestone, after m4b, 0d
+
+  section Hardening
+  Performance, security, docs, 1.0      :m5, after m4b, 28d
+```
+
+## M0 — Foundations
+
+**Goal:** prove the risky parts and make the repository buildable.
+
+- `pyproject.toml` with `uv`, Python 3.11–3.13, `ruff`, `mypy`, `pytest`,
+  `import-linter`.
+- Package skeleton and the dependency rules from [Architecture](./architecture).
+- Core dataclasses, IDs, value objects, and invariants with unit tests.
+- Calendar and schedule engine spike with a 10,000-item benchmark.
+- CRDT document schema and a two-client convergence spike with `pycrdt`.
+- MSPDI parse spike against a real MS Project and a ProjectLibre export.
+- PySide6 window with a Gantt scene prototype and an Urwid dashboard prototype.
+- Diagram module contract, registry, and Graphviz `dot -Tjson` spike: render returned
+  geometry in a Qt scene, verify the deterministic layered fallback, and measure a
+  2,000-node graph.
+- CI running lint, types, tests, and docs build.
+
+**Exit criteria:** a tagged internal build, the 10,000-item schedule under one second,
+two clients converge on randomized edits, and the MSPDI spike maps hierarchy,
+durations, and all four dependency types. If `pycrdt` cannot meet the convergence or
+performance bar, the decision is revisited before M1.
+
+## M1 — Single-user preview
+
+**Goal:** plan a project offline with four methodologies.
+
+- Project creation, open, and local persistence.
+- Registry-driven shell and `DiagramHost`; the six built-in modules register through
+  the public contract rather than a static tab list.
+- Graphviz WBS/OBS **Chart** tabs and the deterministic fallback path.
+- WBS tree with add, rename, delete, reparent, kinds, and rollups.
+- OBS tree with units, managers, and membership.
+- Gantt with dependencies, calendar shading, working-week/weekend controls, recurring
+  days off, the seven disabled-by-default holiday packs, critical path, and zoom.
+- RACI matrix with derivation and manual overrides.
+- Responsibility-overlap check with the `prevent` / `warn` choice and project/user
+  defaults.
+- Inspector, commands, undo/redo, search, and validation messages.
+- Shared export service for PNG and PDF of the implemented views, with the export
+  dialog, scope handling, and cancellation.
+- JSON export/import for backups.
+
+**Exit criteria:** create a 100-item plan, schedule it, derive RACI, resolve a
+same-responsible-person overlap in both `prevent` and `warn` modes, close the app,
+reopen it, and find identical state; the four views agree with the acceptance criteria.
+This is a developer preview, not a supported release.
+
+## M2 — Team beta
+
+**Goal:** two or more people work on one project.
+
+- Server with config, migrations, metadata database, and data directory lock.
+- Local accounts, Argon2id, access and refresh tokens, rate limits.
+- Project membership and roles with REST enforcement.
+- WebSocket tickets, rooms, sync, and viewer write protection.
+- Presence, comments, and the connection status UI.
+- Offline editing, reconnect, and local caches.
+- Backup and restore commands.
+- Headless mode and the first TUI tabs.
+
+**Exit criteria:** two clients edit concurrently and converge, a third viewer is
+read-only, an offline client reconnects without losing edits, and a backup restores a
+project. This is the first externally usable beta.
+
+## M3 — Feature complete
+
+**Goal:** all six methodologies and the links between them.
+
+- PERT network view, estimates, expected durations, critical path, and probability.
+- PERT notation switch: activity-on-node (default) and read-only activity-on-arrow for
+  finish-to-start networks with zero lag; the choice is a shared project setting.
+- Explicit PERT↔Gantt synchronization: one precedence network, PERT duration results
+  feeding the Gantt calendar, estimate changes reflected in bars, and no PERT dates.
+- FMEA table, RPN, filters, and action promotion.
+- FMEA project-wide O/S/D scale, ordered criticality bands with heatmap legend, and
+  per-user action-column visibility.
+- Cross-methodology integrity panel and link checks.
+- Duration source switching between manual and PERT.
+- Baselines, progress, and variance display.
+- Optional client plugin loader: manifest, API version, allowlist, enhancer/new-module
+  registration, and the namespaced `extensions` data path.
+- Single-file `.dyp` project export/import, plus MSPDI, CSV, and JSON export.
+- Complete view export matrix: PNG, JPEG, WEBP, and PDF for every registered diagram and
+  table, plus XLSX for table surfaces, with formula-injection hardening and export
+  acceptance tests.
+- Full keyboard and accessibility pass on the main views.
+
+**Exit criteria:** every business requirement has a passing acceptance test, and every
+view is reachable from an empty project without a manual.
+
+## M4 — Interoperability and distribution
+
+**Goal:** installable, importable, deployable.
+
+- MSPDI import with the report, date-preservation option, and hardening.
+- ProjectLibre workflow documented and tested.
+- FTP and S3 blob backends behind the `BlobStore` interface.
+- PyInstaller artefacts for all five platform/architecture combinations.
+- Bundled Graphviz runtime, EPL-1.0 notices, and the diagram-layout smoke test.
+- Bundled Qt PNG/JPEG/WEBP image plugins and `openpyxl`; view-export smoke test writes
+  and reopens every format.
+- Code signing and macOS notarization.
+- TUI complete: users, sessions, logs, storage, backups.
+- systemd and reverse-proxy deployment documentation.
+- Installer-free distribution bundles with checksums.
+
+**Exit criteria:** each artefact passes the smoke tests on a clean machine, a real MSPDI
+file imports with a reviewed report, and a server runs headless behind TLS for a week
+without intervention.
+
+## M5 — Hardening and 1.0
+
+**Goal:** a release that can be recommended.
+
+- Performance work against the targets in [Testing](./testing).
+- Security review, authorization matrix, parser fuzzing, dependency audit.
+- Backup/restore drill, corruption quarantine drill, upgrade with migration.
+- Accessibility review with keyboard-only and screen-reader passes.
+- Documentation complete: user guide, admin guide, reference, troubleshooting.
+- Release notes, changelog, versioning policy, and support boundaries.
+
+**Exit criteria:** all acceptance criteria pass, no open critical or high security
+findings, the manual release checklist is complete, and the docs build with no broken
+links.
+
+## MVP definition
+
+The minimum viable product is **M3 plus filesystem storage and the split binaries**:
+all six methodologies, cross-links, collaboration, offline editing, and a packaged
+desktop client with a server. MSPDI import, FTP/S3, and the full platform matrix are
+valuable but do not block an MVP for a team that can export XML from ProjectLibre.
+
+| Capability | MVP | 1.0 |
+|---|---|---|
+| WBS, OBS, Gantt, PERT, RACI, FMEA | Yes | Yes |
+| Cross-methodology links | Yes | Yes |
+| Modular diagram platform and Graphviz layout | Yes | Yes |
+| Diagram/table image, PDF, and XLSX export | Yes | Yes |
+| Optional client plugins | No | Yes (Should) |
+| Collaboration with roles | Yes | Yes |
+| Offline editing | Yes | Yes |
+| Filesystem storage | Yes | Yes |
+| MSPDI import | Optional | Yes |
+| FTP and S3 | No | Yes |
+| Five platform artefacts | Two (Linux, Windows) | Five |
+| Signed and notarized builds | No | Yes |
+| Full admin TUI | Partial | Yes |
+| Security and accessibility review | Basic | Complete |
+
+## First vertical slice
+
+Before building breadth, implement one thin path end to end:
+
+1. Create a project on the embedded server.
+2. Add a small WBS with a work package under a summary.
+3. Create an OBS unit with a manager and a member.
+4. Open the RACI view and see the manager as accountable and the member as responsible.
+5. Edit the item name in a second client and see the first client update.
+6. Close both clients, restart, and find the same state.
+
+This slice exercises the document schema, the derivation engine, the snapshot pipeline,
+Qt models, the room, persistence, and reconnect. It is the cheapest way to discover
+that one of those boundaries is wrong.
+
+## Risks
+
+| Risk | Likelihood | Impact | Mitigation | Trigger to act |
+|---|---|---|---|---|
+| CRDT semantics produce confusing states | High | High | Spikes, convergence tests, integrity panel, documented conflict rules | More than one anomaly class per sprint |
+| Custom Gantt and PERT rendering takes longer than planned | High | Medium | Prototype in M0; defer bar dragging; virtualize rows | Prototype misses 10k-row scroll target |
+| PyInstaller and Qt packaging issues per platform | Medium | High | CI matrix from M1; onefile; smoke tests | Any artefact fails to start twice |
+| MSPDI quirks across exporters | Medium | Medium | Golden fixtures, exact warning assertions | Import report differs between exporters |
+| SQLite contention under collaboration | Low | High | Per-project ystores, WAL, load test with 50 clients and 15 editors | p95 write latency above target |
+| TUI and asyncio integration is fragile | Medium | Medium | Headless default, spike in M0, no mouse dependence | TUI blocks the loop under load |
+| Scope creep across methodologies | High | High | MVP gate, deferred list, explicit non-goals | New feature without an accepted requirement |
+| Security exposure of self-hosted servers | Medium | High | TLS proxy defaults, security review, safe bind defaults | Any auth or parser finding |
+| Small team capacity | High | High | Vertical slices, milestone exits, no gold-plating | Two milestones slip by more than 20 % |
+
+## Post-1.0 candidates
+
+In rough order of expected value:
+
+1. Native `.mpp` import through an optional MPXJ bridge.
+2. Full resource leveling: allocation-based load, cost trade-offs, resource-specific
+   calendars, and multi-project overallocation resolution. The limited
+   same-responsible-person policy ships in 1.0.
+3. Monte Carlo schedule simulation.
+4. OIDC/SSO and MFA.
+5. Multiple calendars and per-resource working times.
+6. Commenter role and field-level permissions.
+7. Auto-update and an installer.
+8. Portfolio view and cross-project dependencies.
+9. Earned value management.
+10. Localization beyond English.
+11. Prometheus metrics and OpenTelemetry traces.
+12. Web client reusing the protocol and core through a service boundary.
+
+Items are candidates, not commitments. Each requires a requirement, an acceptance
+criterion, and a security note before entering a milestone.
+
+## Related documents
+
+- Scope and open decisions in [Vision and scope](./vision-and-scope)
+- Requirements and acceptance criteria in [Requirements](./requirements)
+- Test gates in [Testing](./testing)
